@@ -1,0 +1,858 @@
+use crate::agent::events::{
+    AgentState, AgentStatusSnapshot, ApprovalDecision, PendingApproval, ServerEvent,
+};
+use crate::browser::BrowserManager;
+use crate::config::{SafetyMode, normalize_display_path};
+use crate::protocol::{
+    ToolResultEnvelope, build_bootstrap_prompt, format_tool_results, parse_response,
+};
+use crate::store::{SessionRecord, Store, ToolExecutionRecord};
+use crate::tools::{SafetyDecision, ToolExecutor, evaluate_safety};
+use anyhow::{Result, anyhow};
+use chrono::Utc;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot, watch};
+
+struct PendingEntry {
+    info: PendingApproval,
+    tx: oneshot::Sender<ApprovalDecision>,
+}
+
+struct RuntimeState {
+    active_session_id: String,
+    state: AgentState,
+    auto_turn: usize,
+    detail: Option<String>,
+    running: bool,
+    cancel_tx: Option<watch::Sender<bool>>,
+    pending_approvals: HashMap<String, PendingEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub turns_executed: usize,
+    pub final_state: AgentState,
+    pub final_prose: String,
+}
+
+#[derive(Clone)]
+pub struct AgentOrchestrator {
+    store: Store,
+    browser: BrowserManager,
+    executor: ToolExecutor,
+    events_tx: broadcast::Sender<ServerEvent>,
+    max_auto_turns: usize,
+    max_tool_result_bytes: usize,
+    safety_mode: Arc<RwLock<SafetyMode>>,
+    runtime: Arc<Mutex<RuntimeState>>,
+}
+
+#[derive(Serialize)]
+struct AttachmentMeta {
+    id: String,
+    name: String,
+    size_bytes: i64,
+    mime_type: String,
+}
+
+impl AgentOrchestrator {
+    pub fn new(
+        store: Store,
+        browser: BrowserManager,
+        executor: ToolExecutor,
+        initial_session_id: String,
+        max_auto_turns: usize,
+        max_tool_result_bytes: usize,
+        safety_mode: SafetyMode,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        Self {
+            store,
+            browser,
+            executor,
+            events_tx,
+            max_auto_turns,
+            max_tool_result_bytes,
+            safety_mode: Arc::new(RwLock::new(safety_mode)),
+            runtime: Arc::new(Mutex::new(RuntimeState {
+                active_session_id: initial_session_id,
+                state: AgentState::Idle,
+                auto_turn: 0,
+                detail: None,
+                running: false,
+                cancel_tx: None,
+                pending_approvals: HashMap::new(),
+            })),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit(&self, event: ServerEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub async fn status_snapshot(&self) -> AgentStatusSnapshot {
+        let rt = self.runtime.lock().await;
+        let mode = *self.safety_mode.read().await;
+        AgentStatusSnapshot {
+            active_session_id: rt.active_session_id.clone(),
+            state: rt.state,
+            auto_turn: rt.auto_turn,
+            max_auto_turns: self.max_auto_turns,
+            safety_mode: mode,
+            pending_approvals: rt
+                .pending_approvals
+                .values()
+                .map(|e| e.info.clone())
+                .collect(),
+            detail: rt.detail.clone(),
+        }
+    }
+
+    pub async fn safety_mode(&self) -> SafetyMode {
+        *self.safety_mode.read().await
+    }
+
+    pub async fn set_safety_mode(&self, mode: SafetyMode) {
+        *self.safety_mode.write().await = mode;
+        self.emit(ServerEvent::SafetyModeChanged { mode });
+    }
+
+    pub async fn active_session_id(&self) -> String {
+        self.runtime.lock().await.active_session_id.clone()
+    }
+
+    pub async fn set_active_session(&self, session_id: &str) -> Result<SessionRecord> {
+        let session = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("Session {session_id} not found"))?;
+        {
+            let mut rt = self.runtime.lock().await;
+            if rt.running {
+                return Err(anyhow!(
+                    "Cannot switch sessions while the agent is actively running. Stop the agent first."
+                ));
+            }
+            rt.active_session_id = session.id.clone();
+            rt.state = AgentState::Idle;
+            rt.auto_turn = 0;
+            rt.detail = None;
+        }
+        self.emit(ServerEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        call_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        let entry = {
+            let mut rt = self.runtime.lock().await;
+            rt.pending_approvals.remove(call_id)
+        };
+        let Some(entry) = entry else {
+            return Err(anyhow!("No pending approval found for call_id '{call_id}'"));
+        };
+        let approved = decision.approved;
+        let _ = entry.tx.send(decision);
+        self.emit(ServerEvent::ConfirmationResolved {
+            call_id: call_id.to_string(),
+            approved,
+        });
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        {
+            let mut rt = self.runtime.lock().await;
+            if let Some(tx) = &rt.cancel_tx {
+                let _ = tx.send(true);
+            }
+            for (call_id, entry) in rt.pending_approvals.drain() {
+                let _ = entry.tx.send(ApprovalDecision {
+                    approved: false,
+                    note: Some("Aborted by user".to_string()),
+                });
+                self.emit(ServerEvent::ConfirmationResolved {
+                    call_id,
+                    approved: false,
+                });
+            }
+        }
+        let _ = self.browser.stop_generation().await;
+        Ok(())
+    }
+
+    pub async fn submit_prompt(
+        &self,
+        session_id: String,
+        prompt: String,
+        attachment_ids: Vec<String>,
+    ) -> Result<()> {
+        if prompt.trim().is_empty() && attachment_ids.is_empty() {
+            return Err(anyhow!("Prompt cannot be empty"));
+        }
+
+        let cancel_rx = {
+            let mut rt = self.runtime.lock().await;
+            if rt.running {
+                return Err(anyhow!(
+                    "Agent is already running. Wait for completion or click Stop."
+                ));
+            }
+            let (tx, rx) = watch::channel(false);
+            rt.active_session_id = session_id.clone();
+            rt.running = true;
+            rt.auto_turn = 0;
+            rt.cancel_tx = Some(tx);
+            rx
+        };
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this
+                .execute_loop(session_id.clone(), prompt, attachment_ids, cancel_rx)
+                .await
+            {
+                tracing::error!("Agent loop error: {e}");
+                this.set_state(&session_id, AgentState::Error, 0, Some(e.to_string()))
+                    .await;
+                this.emit(ServerEvent::Error {
+                    session_id: Some(session_id),
+                    message: e.to_string(),
+                });
+            }
+            let mut rt = this.runtime.lock().await;
+            rt.running = false;
+            rt.cancel_tx = None;
+        });
+
+        Ok(())
+    }
+
+    /// Runs a prompt synchronously to completion (primarily used by E2E tests and CLI mode).
+    pub async fn run_prompt_to_completion(
+        &self,
+        session_id: String,
+        prompt: String,
+        attachment_ids: Vec<String>,
+    ) -> Result<RunSummary> {
+        let cancel_rx = {
+            let mut rt = self.runtime.lock().await;
+            if rt.running {
+                return Err(anyhow!("Agent is already running"));
+            }
+            let (tx, rx) = watch::channel(false);
+            rt.active_session_id = session_id.clone();
+            rt.running = true;
+            rt.auto_turn = 0;
+            rt.cancel_tx = Some(tx);
+            rx
+        };
+
+        let result = self
+            .execute_loop(session_id, prompt, attachment_ids, cancel_rx)
+            .await;
+
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.running = false;
+            rt.cancel_tx = None;
+        }
+        result
+    }
+
+    async fn execute_loop(
+        &self,
+        session_id: String,
+        prompt: String,
+        attachment_ids: Vec<String>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<RunSummary> {
+        let mut session = self
+            .store
+            .get_session(&session_id)?
+            .ok_or_else(|| anyhow!("Session {session_id} not found"))?;
+        let workspace_root = PathBuf::from(&session.workspace_root);
+
+        let is_first_turn = session.turn_count == 0;
+
+        // Auto-title fresh sessions from first user prompt
+        if is_first_turn && session.title == "New Agent Chat" {
+            let title: String = prompt
+                .lines()
+                .next()
+                .unwrap_or("Agent Chat")
+                .trim()
+                .chars()
+                .take(52)
+                .collect();
+            if !title.is_empty() {
+                let _ = self.store.update_session_title(&session.id, &title);
+                session.title = title;
+                self.emit(ServerEvent::SessionUpdated {
+                    session: session.clone(),
+                });
+            }
+        }
+
+        // Resolve user uploaded attachments
+        let mut outbound_attachments: Vec<PathBuf> = Vec::new();
+        let mut attachment_metas: Vec<AttachmentMeta> = Vec::new();
+        for aid in &attachment_ids {
+            if let Ok(Some(art)) = self.store.get_artifact(aid) {
+                let p = PathBuf::from(&art.stored_path);
+                if p.is_file() {
+                    outbound_attachments.push(p);
+                    attachment_metas.push(AttachmentMeta {
+                        id: art.id,
+                        name: art.name,
+                        size_bytes: art.size_bytes,
+                        mime_type: art.mime_type,
+                    });
+                }
+            }
+        }
+        let attachments_json = if attachment_metas.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&attachment_metas).ok()
+        };
+
+        // Store clean user prompt
+        let user_msg = self.store.add_message(
+            &session.id,
+            "user",
+            &prompt,
+            false,
+            attachments_json,
+        )?;
+        self.emit(ServerEvent::MessageAdded { message: user_msg });
+
+        // Prepend system bootstrap on Turn 1 (stored as internal for Raw Protocol view)
+        let mut outbound_text = if is_first_turn {
+            let bootstrapped = build_bootstrap_prompt(&workspace_root, &prompt);
+            let raw_msg = self
+                .store
+                .add_message(&session.id, "system_bootstrap", &bootstrapped, true, None)?;
+            self.emit(ServerEvent::MessageAdded { message: raw_msg });
+            bootstrapped
+        } else {
+            prompt.clone()
+        };
+
+        let mut auto_turn: usize = 0;
+        let mut final_prose = String::new();
+        let mut consecutive_same_error: Option<(String, usize)> = None;
+
+        loop {
+            if *cancel_rx.borrow() {
+                self.set_state(
+                    &session.id,
+                    AgentState::Paused,
+                    auto_turn,
+                    Some("Stopped by user".to_string()),
+                )
+                .await;
+                return Ok(RunSummary {
+                    turns_executed: auto_turn,
+                    final_state: AgentState::Paused,
+                    final_prose,
+                });
+            }
+
+            let wait_state = if auto_turn == 0 {
+                AgentState::WaitingForGemini
+            } else {
+                AgentState::AutoReplying
+            };
+            self.set_state(&session.id, wait_state, auto_turn, None)
+                .await;
+
+            // Send prompt + attachments to Gemini via CDP
+            let prev_count = match self
+                .browser
+                .send_message(&outbound_text, &outbound_attachments)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let snap = self.browser.snapshot().await;
+                    self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                    return Err(e);
+                }
+            };
+
+            // Stream response until completion
+            let this_for_stream = self.clone();
+            let sid_for_stream = session.id.clone();
+            let raw_response = match self
+                .browser
+                .wait_for_response(
+                    prev_count,
+                    move |partial| {
+                        this_for_stream.emit(ServerEvent::StreamingDelta {
+                            session_id: sid_for_stream.clone(),
+                            text: partial,
+                        });
+                    },
+                    cancel_rx.clone(),
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let snap = self.browser.snapshot().await;
+                    self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                    if *cancel_rx.borrow() {
+                        self.set_state(
+                            &session.id,
+                            AgentState::Paused,
+                            auto_turn,
+                            Some("Stopped by user".to_string()),
+                        )
+                        .await;
+                        return Ok(RunSummary {
+                            turns_executed: auto_turn,
+                            final_state: AgentState::Paused,
+                            final_prose,
+                        });
+                    }
+                    return Err(e);
+                }
+            };
+
+            // Clear streaming indicator
+            self.emit(ServerEvent::StreamingDelta {
+                session_id: session.id.clone(),
+                text: String::new(),
+            });
+
+            // Persist chat URL (critical after Turn 1 when /app becomes /app/<id>)
+            if let Some(current_url) = self.browser.get_current_url().await {
+                if session.gemini_chat_url.as_deref() != Some(current_url.as_str()) {
+                    let _ = self.store.update_session_url(&session.id, &current_url);
+                    session.gemini_chat_url = Some(current_url);
+                }
+            }
+            if let Ok(tc) = self.store.increment_session_turn(&session.id) {
+                session.turn_count = tc;
+            }
+            self.emit(ServerEvent::SessionUpdated {
+                session: session.clone(),
+            });
+
+            // Record raw assistant response for Raw Protocol tab
+            let raw_asst = self
+                .store
+                .add_message(&session.id, "assistant_raw", &raw_response, true, None)?;
+            self.emit(ServerEvent::MessageAdded { message: raw_asst });
+
+            // Parse prose and structured tool calls
+            let parsed = parse_response(&raw_response);
+            if !parsed.prose.is_empty() {
+                final_prose = parsed.prose.clone();
+                let visible_msg = self.store.add_message(
+                    &session.id,
+                    "assistant",
+                    &parsed.prose,
+                    false,
+                    None,
+                )?;
+                self.emit(ServerEvent::MessageAdded {
+                    message: visible_msg,
+                });
+            }
+
+            // If Gemini emitted no tool calls and no parse errors, turn is complete!
+            if parsed.tool_calls.is_empty() && parsed.parse_errors.is_empty() {
+                self.set_state(&session.id, AgentState::Idle, auto_turn, None)
+                    .await;
+                return Ok(RunSummary {
+                    turns_executed: auto_turn + 1,
+                    final_state: AgentState::Idle,
+                    final_prose,
+                });
+            }
+
+            // Enforce max_auto_turns circuit breaker
+            if auto_turn >= self.max_auto_turns {
+                let msg = format!(
+                    "Paused after reaching max_auto_turns ({}). Send a follow-up message to continue.",
+                    self.max_auto_turns
+                );
+                let notice = self.store.add_message(&session.id, "system", &msg, false, None)?;
+                self.emit(ServerEvent::MessageAdded { message: notice });
+                self.set_state(
+                    &session.id,
+                    AgentState::Paused,
+                    auto_turn,
+                    Some(msg),
+                )
+                .await;
+                return Ok(RunSummary {
+                    turns_executed: auto_turn,
+                    final_state: AgentState::Paused,
+                    final_prose,
+                });
+            }
+
+            // Execute parsed tool calls sequentially
+            self.set_state(&session.id, AgentState::ExecutingTools, auto_turn + 1, None)
+                .await;
+
+            let mut results: Vec<ToolResultEnvelope> = Vec::new();
+            let mut next_attachments: Vec<PathBuf> = Vec::new();
+            let mut attached_display_names: Vec<String> = Vec::new();
+            let mut prior_mutating_blocked = false;
+            let mut repeated_error_paused = false;
+
+            for call in &parsed.tool_calls {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+
+                let mode = self.safety_mode().await;
+                let safety = evaluate_safety(call, &workspace_root, mode);
+                let needs_approval = safety.requires_approval();
+
+                let mut exec_rec = ToolExecutionRecord {
+                    id: call.call_id.clone(),
+                    session_id: session.id.clone(),
+                    turn_number: (auto_turn + 1) as i64,
+                    tool_name: call.kind.name().to_string(),
+                    args_json: call.raw_json.clone(),
+                    status: if prior_mutating_blocked {
+                        "skipped".to_string()
+                    } else if needs_approval {
+                        "awaiting_approval".to_string()
+                    } else {
+                        "running".to_string()
+                    },
+                    dangerous: call.dangerous || needs_approval,
+                    danger_reason: if needs_approval {
+                        Some(safety.reasons().join("; "))
+                    } else {
+                        call.danger_reason.clone()
+                    },
+                    summary: None,
+                    output: None,
+                    log_path: None,
+                    diff: None,
+                    snapshot_id: None,
+                    exit_code: None,
+                    created_at: Utc::now().to_rfc3339(),
+                    finished_at: None,
+                };
+                let _ = self.store.insert_tool_execution(&exec_rec);
+                self.emit(ServerEvent::ToolCallStarted {
+                    execution: exec_rec.clone(),
+                });
+
+                // Skip remaining calls in this turn if an earlier mutating call failed or was denied
+                if prior_mutating_blocked {
+                    let msg = "Skipped because an earlier mutating tool call in this turn failed or was denied by the user.".to_string();
+                    let _ = self.store.update_tool_execution(
+                        &exec_rec.id,
+                        "skipped",
+                        Some("Skipped due to prior failure/denial"),
+                        Some(&msg),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    exec_rec.status = "skipped".to_string();
+                    exec_rec.summary = Some("Skipped due to prior failure/denial".to_string());
+                    exec_rec.output = Some(msg.clone());
+                    exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+                    self.emit(ServerEvent::ToolCallFinished {
+                        execution: exec_rec,
+                    });
+                    results.push(ToolResultEnvelope {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.kind.name().to_string(),
+                        status: "skipped".to_string(),
+                        exit_code: None,
+                        summary: "Skipped due to prior error/denial".to_string(),
+                        output: msg,
+                        log_path: None,
+                    });
+                    continue;
+                }
+
+                // Hybrid danger confirmation gate
+                if let SafetyDecision::RequireApproval { reasons } = safety {
+                    self.set_state(
+                        &session.id,
+                        AgentState::AwaitingApproval,
+                        auto_turn + 1,
+                        Some(format!("Awaiting approval for {}", call.kind.name())),
+                    )
+                    .await;
+
+                    let (tx, rx) = oneshot::channel();
+                    let approval = PendingApproval {
+                        call_id: call.call_id.clone(),
+                        session_id: session.id.clone(),
+                        tool_name: call.kind.name().to_string(),
+                        args_json: call.raw_json.clone(),
+                        reasons: reasons.clone(),
+                    };
+                    {
+                        let mut rt = self.runtime.lock().await;
+                        rt.pending_approvals.insert(
+                            call.call_id.clone(),
+                            PendingEntry {
+                                info: approval.clone(),
+                                tx,
+                            },
+                        );
+                    }
+                    self.emit(ServerEvent::ConfirmationRequired { approval });
+
+                    let decision = match rx.await {
+                        Ok(d) => d,
+                        Err(_) => ApprovalDecision {
+                            approved: false,
+                            note: Some("Approval channel cancelled".to_string()),
+                        },
+                    };
+
+                    if !decision.approved {
+                        let note_str = decision
+                            .note
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!(" User note: {s}"))
+                            .unwrap_or_default();
+                        let deny_out = format!("User denied execution of {}.{}", call.kind.name(), note_str);
+                        let _ = self.store.update_tool_execution(
+                            &exec_rec.id,
+                            "denied",
+                            Some("Denied by user"),
+                            Some(&deny_out),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        exec_rec.status = "denied".to_string();
+                        exec_rec.summary = Some("Denied by user".to_string());
+                        exec_rec.output = Some(deny_out.clone());
+                        exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+                        self.emit(ServerEvent::ToolCallFinished {
+                            execution: exec_rec,
+                        });
+                        results.push(ToolResultEnvelope {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.kind.name().to_string(),
+                            status: "denied".to_string(),
+                            exit_code: None,
+                            summary: "Denied by user".to_string(),
+                            output: deny_out,
+                            log_path: None,
+                        });
+                        prior_mutating_blocked = true;
+                        continue;
+                    }
+
+                    // Approved: transition back to ExecutingTools
+                    self.set_state(&session.id, AgentState::ExecutingTools, auto_turn + 1, None)
+                        .await;
+                    let _ = self.store.update_tool_execution(
+                        &exec_rec.id,
+                        "running",
+                        Some("Approved by user"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+
+                // Execute local tool with live output streaming
+                let ev_this = self.clone();
+                let ev_sid = session.id.clone();
+                let ev_cid = call.call_id.clone();
+                let outcome = self
+                    .executor
+                    .execute(
+                        &session.id,
+                        &workspace_root,
+                        call,
+                        move |chunk| {
+                            ev_this.emit(ServerEvent::ToolOutputChunk {
+                                session_id: ev_sid.clone(),
+                                call_id: ev_cid.clone(),
+                                chunk,
+                            });
+                        },
+                        cancel_rx.clone(),
+                    )
+                    .await;
+
+                let _ = self.store.update_tool_execution(
+                    &exec_rec.id,
+                    &outcome.status,
+                    Some(&outcome.summary),
+                    Some(&outcome.output),
+                    outcome.log_path.as_deref(),
+                    outcome.diff.as_deref(),
+                    outcome.snapshot_id.as_deref(),
+                    outcome.exit_code,
+                );
+                exec_rec.status = outcome.status.clone();
+                exec_rec.summary = Some(outcome.summary.clone());
+                exec_rec.output = Some(outcome.output.clone());
+                exec_rec.log_path = outcome.log_path.clone();
+                exec_rec.diff = outcome.diff.clone();
+                exec_rec.snapshot_id = outcome.snapshot_id.clone();
+                exec_rec.exit_code = outcome.exit_code;
+                exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+
+                self.emit(ServerEvent::ToolCallFinished {
+                    execution: exec_rec,
+                });
+
+                if let Some(ref snap_id) = outcome.snapshot_id {
+                    if let Ok(Some(snap)) = self.store.get_snapshot(snap_id) {
+                        self.emit(ServerEvent::FileDiff {
+                            session_id: session.id.clone(),
+                            call_id: call.call_id.clone(),
+                            snapshot: snap,
+                        });
+                    }
+                }
+
+                if let Some(artifact) = outcome.delivered_artifact {
+                    self.emit(ServerEvent::DeliveredFile {
+                        session_id: session.id.clone(),
+                        call_id: call.call_id.clone(),
+                        artifact,
+                    });
+                }
+
+                if let Some(attach_path) = outcome.attach_path {
+                    attached_display_names.push(normalize_display_path(&attach_path));
+                    next_attachments.push(attach_path);
+                }
+
+                if outcome.status == "failed" {
+                    let sig = format!("{}:{}", call.kind.name(), call.raw_json);
+                    match &mut consecutive_same_error {
+                        Some((prev_sig, count)) if *prev_sig == sig => {
+                            *count += 1;
+                            if *count >= 3 {
+                                repeated_error_paused = true;
+                            }
+                        }
+                        _ => {
+                            consecutive_same_error = Some((sig, 1));
+                        }
+                    }
+                    if call.kind.is_mutating() {
+                        prior_mutating_blocked = true;
+                    }
+                } else {
+                    consecutive_same_error = None;
+                }
+
+                results.push(ToolResultEnvelope {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.kind.name().to_string(),
+                    status: outcome.status,
+                    exit_code: outcome.exit_code,
+                    summary: outcome.summary,
+                    output: outcome.output,
+                    log_path: outcome.log_path,
+                });
+            }
+
+            if *cancel_rx.borrow() {
+                self.set_state(
+                    &session.id,
+                    AgentState::Paused,
+                    auto_turn + 1,
+                    Some("Stopped by user".to_string()),
+                )
+                .await;
+                return Ok(RunSummary {
+                    turns_executed: auto_turn + 1,
+                    final_state: AgentState::Paused,
+                    final_prose,
+                });
+            }
+
+            if repeated_error_paused {
+                let msg = "Paused: the exact same tool call failed 3 times in a row. Review the error and send guidance to continue.".to_string();
+                let notice = self.store.add_message(&session.id, "system", &msg, false, None)?;
+                self.emit(ServerEvent::MessageAdded { message: notice });
+                self.set_state(
+                    &session.id,
+                    AgentState::Paused,
+                    auto_turn + 1,
+                    Some(msg),
+                )
+                .await;
+                return Ok(RunSummary {
+                    turns_executed: auto_turn + 1,
+                    final_state: AgentState::Paused,
+                    final_prose,
+                });
+            }
+
+            auto_turn += 1;
+            let include_drift_reminder = auto_turn % 8 == 0;
+            let auto_reply = format_tool_results(
+                &results,
+                &parsed.parse_errors,
+                &attached_display_names,
+                self.max_tool_result_bytes,
+                include_drift_reminder,
+            );
+
+            // Store raw auto-reply as internal so default UI stays clean
+            let reply_msg = self
+                .store
+                .add_message(&session.id, "tool_reply", &auto_reply, true, None)?;
+            self.emit(ServerEvent::MessageAdded { message: reply_msg });
+
+            outbound_text = auto_reply;
+            outbound_attachments = next_attachments;
+        }
+    }
+
+    async fn set_state(
+        &self,
+        session_id: &str,
+        state: AgentState,
+        auto_turn: usize,
+        detail: Option<String>,
+    ) {
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.state = state;
+            rt.auto_turn = auto_turn;
+            rt.detail = detail.clone();
+        }
+        self.emit(ServerEvent::AgentStateChanged {
+            session_id: session_id.to_string(),
+            state,
+            auto_turn,
+            max_auto_turns: self.max_auto_turns,
+            detail,
+        });
+    }
+}

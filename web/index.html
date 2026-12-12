@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Antigravity</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Chrome Bar (mirrors Antigravity header) -->
+    <header class="topbar">
+      <div class="topbar-sidebar-zone">
+        <!-- Monochrome Antigravity "A" mark (flat, no glow) -->
+        <div class="ag-logo" title="Antigravity Gemini Harness" aria-label="Antigravity">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3.2C8.4 3.2 5.6 10.6 3.5 19.6c-.2.8.6 1.4 1.3.9 2.3-1.7 4.6-2.7 7.2-2.7s4.9 1 7.2 2.7c.7.5 1.5-.1 1.3-.9C18.4 10.6 15.6 3.2 12 3.2Zm0 4.6c1.4 0 2.7 3.1 3.6 6.8-1.1-.4-2.3-.6-3.6-.6s-2.5.2-3.6.6c.9-3.7 2.2-6.8 3.6-6.8Z" fill="currentColor"/>
+          </svg>
+        </div>
+
+        <button type="button" id="toggle-sidebar-btn" class="chrome-icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.25"/>
+            <line x1="5.5" y1="2.5" x2="5.5" y2="13.5" stroke="currentColor" stroke-width="1.25"/>
+          </svg>
+        </button>
+
+        <button type="button" id="refresh-browser-btn" class="chrome-icon-btn" title="Re-check Gemini browser connection" aria-label="Refresh browser connection">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="topbar-main-zone">
+        <div class="breadcrumbs">
+          <button type="button" id="workspace-btn" class="crumb-ws" title="Change workspace directory">
+            <span id="workspace-name">workspace</span>
+          </button>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span id="active-conv-title" class="crumb-title truncate">New Conversation</span>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="turn-counter" class="topbar-meta mono hidden">0/25</span>
+
+          <button type="button" id="browser-pill-btn" class="browser-pill" title="Click to toggle Show / Hide Chrome window">
+            <span id="browser-dot" class="status-dot dot-muted" aria-hidden="true"></span>
+            <span id="browser-status-text">Headless</span>
+          </button>
+
+          <button type="button" id="toggle-inspector-btn" class="chrome-icon-btn" title="Toggle Review & Inspector pane" aria-label="Toggle Inspector pane" aria-pressed="false">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.25"/>
+              <line x1="10.5" y1="2.5" x2="10.5" y2="13.5" stroke="currentColor" stroke-width="1.25"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Layout: Left Sidebar + Pure Black Chat Canvas + On-Demand Right Pane -->
+    <div class="workspace-grid inspector-hidden" id="workspace-grid">
+      <!-- Left Sidebar -->
+      <aside class="sidebar scroller" id="sidebar" aria-label="Navigation and conversations">
+        <div class="sidebar-top">
+          <button type="button" id="new-session-btn" class="new-conv-btn">
+            <span class="plus-glyph" aria-hidden="true">+</span>
+            <span>New Conversation</span>
+          </button>
+
+          <nav class="sidebar-nav" aria-label="Views">
+            <button type="button" id="nav-browser-btn" class="nav-row">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25"/>
+                <path d="M2.3 8h11.4M8 2.2c1.7 1.7 2.6 3.7 2.6 5.8S9.7 12.1 8 13.8C6.3 12.1 5.4 10.1 5.4 8S6.3 3.9 8 2.2Z" stroke="currentColor" stroke-width="1.15"/>
+              </svg>
+              <span id="nav-browser-label">Show Browser</span>
+            </button>
+
+            <button type="button" id="nav-terminal-btn" class="nav-row">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.75" stroke="currentColor" stroke-width="1.25"/>
+                <path d="M4.5 6l2.2 2-2.2 2M8 10h3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Terminal</span>
+            </button>
+
+            <button type="button" id="nav-protocol-btn" class="nav-row">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                <rect x="9" y="2.25" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                <rect x="2.25" y="9" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                <rect x="9" y="9" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.2"/>
+              </svg>
+              <span>Protocol</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-group">
+          <div class="group-header">
+            <span id="agent-group-label">Idle</span>
+            <span id="conv-count" class="group-count"></span>
+          </div>
+          <ul id="sessions-list" class="sessions-list"></ul>
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" id="settings-btn" class="nav-row">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.1" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+            </svg>
+            <span>Settings</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center Pure Black Chat Canvas -->
+      <main class="chat-pane">
+        <!-- Minimal flat notice bar only when Sign-In or Rate-Limit requires action -->
+        <div id="browser-alert-banner" class="alert-banner hidden" role="status" aria-live="polite">
+          <div class="alert-text">
+            <strong id="alert-title">Google Sign-In Required</strong>
+            <span id="alert-message"></span>
+          </div>
+          <div class="alert-actions">
+            <button type="button" id="alert-show-browser-btn" class="flat-btn flat-btn-primary">Show Browser</button>
+            <button type="button" id="alert-check-btn" class="flat-btn">Re-check</button>
+          </div>
+        </div>
+
+        <div id="chat-stream" class="chat-stream scroller" aria-live="polite"></div>
+
+        <!-- Bottom Floating Antigravity Composer -->
+        <div class="composer-outer">
+          <div id="streaming-bar" class="streaming-bar hidden">
+            <span class="spinner-ring" aria-hidden="true"></span>
+            <span id="streaming-label" class="streaming-label">Thinking...</span>
+            <span id="streaming-preview" class="streaming-preview truncate mono"></span>
+          </div>
+
+          <!-- Antigravity-style "N files changed +X -Y >   [Review]" bar -->
+          <div id="files-changed-bar" class="files-changed-bar hidden">
+            <button type="button" id="files-changed-trigger" class="files-changed-left">
+              <span id="files-changed-count">0 files changed</span>
+              <span id="files-changed-add" class="stat-add mono">+0</span>
+              <span id="files-changed-del" class="stat-del mono">-0</span>
+              <span class="chevron-right" aria-hidden="true">&#x203A;</span>
+            </button>
+            <button type="button" id="review-btn" class="review-pill-btn">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.5 2.5h6l3 3v8h-9v-11Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                <path d="M9.5 2.5v3h3" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+              </svg>
+              <span>Review</span>
+            </button>
+          </div>
+
+          <form id="composer-form" class="composer-card">
+            <div id="drop-overlay" class="drop-overlay hidden">Drop files to attach</div>
+            <div id="attachment-chips" class="attachment-chips hidden"></div>
+
+            <textarea
+              id="prompt-input"
+              rows="2"
+              placeholder="Ask anything, @ to context, / for workflows"
+              aria-label="Message Antigravity"
+            ></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <input type="file" id="file-picker" multiple hidden>
+                <button type="button" id="attach-btn" class="toolbar-icon-btn" title="Attach local files" aria-label="Attach files">+</button>
+
+                <button type="button" id="composer-browser-toggle" class="toolbar-chip" title="Toggle headless / visible Chrome window">
+                  <span id="composer-model-label">Gemini Web</span>
+                  <span id="composer-mode-sub" class="toolbar-sub">Headless</span>
+                  <span class="caret" aria-hidden="true">&#x2304;</span>
+                </button>
+              </div>
+
+              <div class="composer-tools-right">
+                <label class="policy-select-wrap" title="Execution safety policy">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2l5 2.2v3.6c0 3.3-2.1 5.6-5 6.4-2.9-.8-5-3.1-5-6.4V4.2L8 2Z" stroke="currentColor" stroke-width="1.25"/>
+                  </svg>
+                  <select id="safety-mode-select" class="toolbar-select" aria-label="Safety mode">
+                    <option value="full_auto_danger_guard">Auto</option>
+                    <option value="safe_auto">Safe</option>
+                  </select>
+                </label>
+
+                <button type="button" id="stop-agent-btn" class="send-circle stop-circle hidden" title="Stop agent execution" aria-label="Stop agent">
+                  <span class="stop-square" aria-hidden="true"></span>
+                </button>
+
+                <button type="submit" id="send-btn" class="send-circle" title="Send message" aria-label="Send message">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3.2 8h9.6M8.6 3.8L12.8 8l-4.2 4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </main>
+
+      <!-- Right Side Pane (Review Diffs / Terminal / Raw Protocol) -->
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Review and logs">
+        <div class="inspector-header">
+          <div class="inspector-tabs" role="tablist">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="diffs">Changes</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="terminal">Terminal</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="protocol">Protocol</button>
+          </div>
+          <button type="button" id="close-inspector-btn" class="chrome-icon-btn" title="Close pane" aria-label="Close pane">&#x2715;</button>
+        </div>
+
+        <div class="inspector-body scroller">
+          <section id="tab-diffs" class="tab-panel">
+            <div id="diffs-container" class="inspector-list">
+              <div class="empty-hint">No modified files in this conversation.</div>
+            </div>
+          </section>
+
+          <section id="tab-terminal" class="tab-panel hidden">
+            <div class="terminal-toolbar">
+              <span class="mono muted">powershell</span>
+              <button type="button" id="clear-terminal-btn" class="flat-btn flat-btn-xs">Clear</button>
+            </div>
+            <pre id="terminal-output" class="terminal-output mono scroller"></pre>
+          </section>
+
+          <section id="tab-protocol" class="tab-panel hidden">
+            <div id="protocol-container" class="inspector-list">
+              <div class="empty-hint">Internal Turn-1 bootstrap and automatic [TOOL_RESULTS] payloads appear here.</div>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Native Modal Dialog: Settings & Workspace -->
+  <dialog id="workspace-dialog" class="modal-dialog" closedby="any" aria-labelledby="workspace-dialog-title">
+    <h1 id="workspace-dialog-title" class="dialog-title">Workspace &amp; Session Settings</h1>
+    <p class="dialog-desc">Configure the local workspace root and inspect the bound Gemini web session.</p>
+    <form method="dialog" id="workspace-form">
+      <label class="field-label" for="workspace-input">Workspace directory</label>
+      <input type="text" id="workspace-input" class="text-input mono" required autofocus>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Visible Chrome Window</div>
+          <div class="settings-sub">Open headed Chrome to sign into Google or inspect live chat</div>
+        </div>
+        <input type="checkbox" id="show-browser-toggle" class="native-check">
+      </div>
+
+      <div class="settings-meta mono" id="chat-url-badge">New Gemini chat</div>
+
+      <div id="workspace-error" class="form-error" aria-live="polite"></div>
+      <div class="dialog-actions">
+        <button type="button" id="workspace-cancel-btn" class="flat-btn">Cancel</button>
+        <button type="submit" value="save" class="flat-btn flat-btn-primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Launch Token Unlock -->
+  <dialog id="auth-dialog" class="modal-dialog" closedby="none" aria-labelledby="auth-dialog-title">
+    <h1 id="auth-dialog-title" class="dialog-title">Unlock Antigravity Harness</h1>
+    <p class="dialog-desc">Enter the launch token printed in your terminal.</p>
+    <form id="auth-form">
+      <label class="field-label" for="auth-token-input">Launch token</label>
+      <input type="password" id="auth-token-input" class="text-input mono" autocomplete="off" required autofocus>
+      <div id="auth-error" class="form-error" aria-live="polite"></div>
+      <div class="dialog-actions">
+        <button type="submit" class="flat-btn flat-btn-primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
