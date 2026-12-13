@@ -343,8 +343,18 @@ function setSafeMarkdown(el, markdown) {
     el.setHTML(html, { sanitizer: MARKDOWN_SANITIZER_CONFIG });
   } else {
     const parsed = new DOMParser().parseFromString(html, "text/html");
-    for (const bad of parsed.body.querySelectorAll("script, iframe, object, embed, style")) {
+    for (const bad of parsed.body.querySelectorAll("script, iframe, object, embed, style, link, meta")) {
       bad.remove();
+    }
+    for (const node of parsed.body.querySelectorAll("*")) {
+      for (const attr of Array.from(node.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith("on") || name === "style" || name === "srcdoc") {
+          node.removeAttribute(attr.name);
+        } else if (name === "href" && !/^https?:\/\//i.test(attr.value.trim())) {
+          node.removeAttribute(attr.name);
+        }
+      }
     }
     el.replaceChildren(...parsed.body.childNodes);
   }
@@ -589,8 +599,12 @@ function renderSidebar() {
     delBtn.title = "Delete conversation";
     delBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await api(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
-      await loadFullState();
+      try {
+        await api(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+        await loadFullState();
+      } catch (err) {
+        alert(err.message);
+      }
     });
 
     right.append(age, delBtn);
@@ -1246,6 +1260,12 @@ function handleServerEvent(ev) {
     }
     case "error":
       appendTerminal(`\n[ERROR] ${ev.message}\n`);
+      hideLiveThoughtCard();
+      els.streamingBar.classList.add("hidden");
+      els.streamingPreview.textContent = "";
+      if (!ev.session_id || ev.session_id === state.activeSessionId) {
+        addLocalSystemNotice(`Error: ${ev.message}`);
+      }
       break;
   }
 }

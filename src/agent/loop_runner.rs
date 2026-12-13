@@ -257,6 +257,14 @@ impl AgentOrchestrator {
                 .await
             {
                 tracing::error!("Agent loop error: {e}");
+                this.emit(ServerEvent::StreamingDelta {
+                    session_id: session_id.clone(),
+                    text: String::new(),
+                });
+                this.emit(ServerEvent::ThinkingDelta {
+                    session_id: session_id.clone(),
+                    thoughts: String::new(),
+                });
                 this.set_state(&session_id, AgentState::Error, 0, Some(e.to_string()))
                     .await;
                 this.emit(ServerEvent::Error {
@@ -411,6 +419,7 @@ impl AgentOrchestrator {
         let mut auto_turn: usize = 0;
         let mut final_prose = String::new();
         let mut consecutive_same_error: Option<(String, usize)> = None;
+        let mut consecutive_parse_only_errors: usize = 0;
 
         loop {
             if *cancel_rx.borrow() {
@@ -592,6 +601,26 @@ impl AgentOrchestrator {
                     final_state: AgentState::Idle,
                     final_prose,
                 });
+            }
+
+            if parsed.tool_calls.is_empty() && !parsed.parse_errors.is_empty() {
+                consecutive_parse_only_errors += 1;
+                if consecutive_parse_only_errors >= 3 {
+                    let msg = "Paused: Gemini produced malformed tool JSON 3 times in a row. Check Raw Protocol or send guidance to continue.".to_string();
+                    let notice =
+                        self.store
+                            .add_message(&session.id, "system", &msg, false, None)?;
+                    self.emit(ServerEvent::MessageAdded { message: notice });
+                    self.set_state(&session.id, AgentState::Paused, auto_turn + 1, Some(msg))
+                        .await;
+                    return Ok(RunSummary {
+                        turns_executed: auto_turn + 1,
+                        final_state: AgentState::Paused,
+                        final_prose,
+                    });
+                }
+            } else {
+                consecutive_parse_only_errors = 0;
             }
 
             // Enforce max_auto_turns circuit breaker

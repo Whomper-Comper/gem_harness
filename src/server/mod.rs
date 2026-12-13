@@ -647,7 +647,36 @@ async fn refresh_browser_health(State(state): State<AppState>, headers: HeaderMa
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
-    match state.browser.inspect_health().await {
+    let inspected = state.browser.inspect_health().await;
+    let needs_restart = match &inspected {
+        Ok(snap) => matches!(
+            snap.status,
+            crate::browser::BrowserStatus::Stopped | crate::browser::BrowserStatus::Error(_)
+        ),
+        Err(_) => true,
+    };
+    let res = if needs_restart {
+        let cur = state.browser.snapshot().await;
+        let sid = state.orchestrator.active_session_id().await;
+        let url = state
+            .store
+            .get_session(&sid)
+            .ok()
+            .flatten()
+            .and_then(|s| s.gemini_chat_url)
+            .or_else(|| {
+                if cur.current_url.starts_with("http://") || cur.current_url.starts_with("https://")
+                {
+                    Some(cur.current_url)
+                } else {
+                    None
+                }
+            });
+        state.browser.start(cur.headless, url).await
+    } else {
+        inspected
+    };
+    match res {
         Ok(snap) => {
             state.orchestrator.emit(ServerEvent::BrowserStateChanged {
                 snapshot: snap.clone(),

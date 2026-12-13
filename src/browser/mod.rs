@@ -797,6 +797,18 @@ impl BrowserManager {
     }
 
     async fn refresh_health_inner(g: &mut BrowserInner) -> Result<()> {
+        if let Some(child) = g.child.as_mut()
+            && let Ok(Some(_exit)) = child.try_wait()
+        {
+            g.child = None;
+            g.cdp = None;
+            g.job = None;
+            g.debug_port = None;
+            let msg = "Chrome browser process exited. Toggle Show Browser or Re-check to restart."
+                .to_string();
+            g.status = BrowserStatus::Error(msg.clone());
+            return Err(anyhow!(msg));
+        }
         if let Err(e) = Self::ensure_bridge_inner(g).await {
             g.status = BrowserStatus::Error(format!("Bridge unavailable: {e}"));
             return Err(e);

@@ -227,14 +227,16 @@ async fn main() -> Result<()> {
             let mut last_url = String::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(4)).await;
-                if let Ok(snap) = b_mon.inspect_health().await {
-                    let changed =
-                        last_status.as_ref() != Some(&snap.status) || last_url != snap.current_url;
-                    if changed {
-                        last_status = Some(snap.status.clone());
-                        last_url = snap.current_url.clone();
-                        o_mon.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-                    }
+                let snap = match b_mon.inspect_health().await {
+                    Ok(s) => s,
+                    Err(_) => b_mon.snapshot().await,
+                };
+                let changed =
+                    last_status.as_ref() != Some(&snap.status) || last_url != snap.current_url;
+                if changed {
+                    last_status = Some(snap.status.clone());
+                    last_url = snap.current_url.clone();
+                    o_mon.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
                 }
             }
         });

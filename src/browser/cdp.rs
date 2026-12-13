@@ -34,7 +34,13 @@ pub struct CdpClient {
     tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     events_tx: broadcast::Sender<CdpEvent>,
-    _io_handle: tokio::task::JoinHandle<()>,
+    io_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        self.io_handle.abort();
+    }
 }
 
 impl CdpClient {
@@ -113,7 +119,7 @@ impl CdpClient {
             tx,
             pending,
             events_tx,
-            _io_handle: io_handle,
+            io_handle,
         })
     }
 
