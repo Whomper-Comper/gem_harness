@@ -160,6 +160,10 @@ impl AgentOrchestrator {
         self.runtime.lock().await.active_session_id.clone()
     }
 
+    pub async fn is_running(&self) -> bool {
+        self.runtime.lock().await.running
+    }
+
     pub async fn set_active_session(&self, session_id: &str) -> Result<SessionRecord> {
         let session = self
             .store

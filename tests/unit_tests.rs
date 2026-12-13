@@ -97,6 +97,67 @@ fn parser_catches_gemini_snippet_fence_and_standalone_json_tool_calls() {
 }
 
 #[test]
+fn parser_repairs_raw_newlines_in_strings_and_parses_ndjson_batches() {
+    let raw_multiline = "```antigravity-tool\n{\"tool\": \"write_file\", \"path\": \"note.txt\", \"content\": \"line 1\n\tline 2\"}\n```";
+    let parsed = parse_response(raw_multiline);
+    assert!(
+        parsed.parse_errors.is_empty(),
+        "unexpected errors: {:?}",
+        parsed.parse_errors
+    );
+    assert_eq!(parsed.tool_calls.len(), 1);
+    match &parsed.tool_calls[0].kind {
+        ToolKind::WriteFile { path, content } => {
+            assert_eq!(path, "note.txt");
+            assert_eq!(content, "line 1\n\tline 2");
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+
+    let ndjson_raw = "```antigravity-tool\n{\"tool\": \"read_file\", \"path\": \"a.rs\"}\n{\"tool\": \"read_file\", \"path\": \"b.rs\"}\n```";
+    let parsed_batch = parse_response(ndjson_raw);
+    assert!(parsed_batch.parse_errors.is_empty());
+    assert_eq!(parsed_batch.tool_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn tools_guard_directory_writes_and_out_of_range_reads() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("small.txt"), "only one line\n").unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let session = store
+        .create_session("EdgeTest", &ws.to_string_lossy())
+        .unwrap();
+    let executor = ToolExecutor::new(store.clone(), ws.join("_logs"), ws.join("_artifacts"), 30);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    // Writing to an existing directory returns a clean directory error
+    let dir_write = &parse_response(
+        "```antigravity-tool\n{\"tool\":\"write_file\",\"path\":\"sub\",\"content\":\"x\"}\n```",
+    )
+    .tool_calls[0];
+    let out = executor
+        .execute(&session.id, ws, dir_write, |_| {}, cancel_rx.clone())
+        .await;
+    assert_eq!(out.status, "failed");
+    assert!(out.output.contains("existing directory"));
+
+    // Out-of-range read_file reports 0 lines cleanly instead of bogus range
+    let oob_read = &parse_response(
+        "```antigravity-tool\n{\"tool\":\"read_file\",\"path\":\"small.txt\",\"start_line\":50,\"end_line\":60}\n```",
+    )
+    .tool_calls[0];
+    let r_out = executor
+        .execute(&session.id, ws, oob_read, |_| {}, cancel_rx.clone())
+        .await;
+    assert_eq!(r_out.status, "succeeded");
+    assert!(r_out.output.contains("0 lines returned"));
+}
+
+#[test]
 fn parser_repairs_windows_backslashes_and_trailing_commas() {
     let raw = r#"
 ```antigravity-tool

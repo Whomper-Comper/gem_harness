@@ -426,14 +426,23 @@ async fn create_session(
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
+    if state.orchestrator.is_running().await {
+        return err_json(
+            StatusCode::CONFLICT,
+            "Cannot create and switch to a new session while the agent is actively running. Stop the agent first.",
+        );
+    }
     let title = body
         .title
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "New Agent Chat".to_string());
-    let ws = body
-        .workspace_root
-        .filter(|w| !w.trim().is_empty())
-        .unwrap_or_else(|| normalize_display_path(&state.config.workspace_root));
+    let ws = match body.workspace_root.filter(|w| !w.trim().is_empty()) {
+        Some(w) => w,
+        None => {
+            let (_, current_ws) = active_session_workspace_path(&state).await;
+            normalize_display_path(&current_ws)
+        }
+    };
 
     let session = match state.store.create_session(&title, &ws) {
         Ok(s) => s,
@@ -441,6 +450,7 @@ async fn create_session(
     };
 
     if let Err(e) = state.orchestrator.set_active_session(&session.id).await {
+        let _ = state.store.delete_session(&session.id);
         return err_json(StatusCode::CONFLICT, e.to_string());
     }
 
@@ -464,6 +474,12 @@ async fn delete_session(
         return r;
     }
     let active = state.orchestrator.active_session_id().await;
+    if active == id && state.orchestrator.is_running().await {
+        return err_json(
+            StatusCode::CONFLICT,
+            "Stop the running agent before deleting the active conversation.",
+        );
+    }
     if let Err(e) = state.store.delete_session(&id) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -495,12 +511,21 @@ async fn switch_session(
         Ok(s) => s,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    if let Some(ref url) = session.gemini_chat_url
-        && let Ok(snap) = state.browser.navigate(url).await
-    {
-        state
-            .orchestrator
-            .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+    if let Some(ref url) = session.gemini_chat_url {
+        if let Ok(snap) = state.browser.navigate(url).await {
+            state
+                .orchestrator
+                .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+        }
+    } else {
+        let cur = state.browser.snapshot().await;
+        if cur.status != crate::browser::BrowserStatus::Stopped
+            && let Ok(snap) = state.browser.new_chat().await
+        {
+            state
+                .orchestrator
+                .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+        }
     }
     axum::Json(session).into_response()
 }

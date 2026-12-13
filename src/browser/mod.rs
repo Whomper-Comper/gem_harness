@@ -433,16 +433,23 @@ impl BrowserManager {
             return Err(anyhow!("Could not click Send button in Gemini composer"));
         }
 
+        let expect_clear = !text.trim().is_empty();
         let mut dispatched =
-            Self::verify_dispatch_inner(&g, prev_count, Duration::from_millis(1200)).await;
+            Self::verify_dispatch_inner(&g, prev_count, expect_clear, Duration::from_millis(1200))
+                .await;
         if !dispatched {
             // Retry with trusted CDP Input.dispatchKeyEvent Enter
             let _: Result<bool> = cdp
                 .eval_js("window.__geminiHarnessBridge.notifyComposerInput()")
                 .await;
             let _ = cdp.dispatch_enter().await;
-            dispatched =
-                Self::verify_dispatch_inner(&g, prev_count, Duration::from_millis(1200)).await;
+            dispatched = Self::verify_dispatch_inner(
+                &g,
+                prev_count,
+                expect_clear,
+                Duration::from_millis(1200),
+            )
+            .await;
         }
         if !dispatched {
             return Err(anyhow!(
@@ -454,19 +461,26 @@ impl BrowserManager {
         Ok(prev_count)
     }
 
-    async fn verify_dispatch_inner(g: &BrowserInner, prev_count: usize, timeout: Duration) -> bool {
+    async fn verify_dispatch_inner(
+        g: &BrowserInner,
+        prev_count: usize,
+        expect_composer_clear: bool,
+        timeout: Duration,
+    ) -> bool {
         let Some(cdp) = g.cdp.as_ref() else {
             return false;
         };
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(90)).await;
-            let rem_len: usize = cdp
-                .eval_js("window.__geminiHarnessBridge.composerTextLength()")
-                .await
-                .unwrap_or(1);
-            if rem_len == 0 {
-                return true;
+            if expect_composer_clear {
+                let rem_len: usize = cdp
+                    .eval_js("window.__geminiHarnessBridge.composerTextLength()")
+                    .await
+                    .unwrap_or(1);
+                if rem_len == 0 {
+                    return true;
+                }
             }
             if let Ok(st) = Self::inspect_bridge_state_inner(g).await
                 && (st.is_streaming || st.response_count > prev_count)

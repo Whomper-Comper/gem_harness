@@ -1,5 +1,6 @@
 (() => {
-  if (window.__geminiHarnessBridge) {
+  const BRIDGE_VERSION = 2;
+  if (window.__geminiHarnessBridge && window.__geminiHarnessBridge.__version === BRIDGE_VERSION) {
     return true;
   }
 
@@ -51,9 +52,17 @@
       ".code-block-decoration, .header-formatted, [data-lang], .code-header"
     );
     if (header) {
-      const raw = (header.getAttribute("data-lang") || header.textContent || "")
-        .replace(/copy\s*code/gi, "")
-        .trim();
+      let raw = header.getAttribute("data-lang") || "";
+      if (!raw) {
+        const hdrClone = header.cloneNode(true);
+        try {
+          hdrClone
+            .querySelectorAll("button, mat-icon, svg, [aria-hidden='true']")
+            .forEach((el) => el.remove());
+        } catch (_) {}
+        raw = hdrClone.textContent || "";
+      }
+      raw = raw.replace(/copy\s*code/gi, "").trim();
       const firstToken = raw.split(/\s+/)[0] || "";
       const lower = firstToken.toLowerCase();
       // Gemini renders unknown fence tags (like ```antigravity-tool) with generic UI labels
@@ -125,6 +134,34 @@
 
     if (tag === "br") return "\n";
     if (tag === "hr") return "\n---\n";
+
+    if (tag === "table") {
+      const rows = Array.from(node.querySelectorAll("tr"));
+      if (rows.length === 0) return "";
+      const matrix = rows
+        .map((tr) =>
+          Array.from(tr.children)
+            .filter((c) => c.tagName === "TH" || c.tagName === "TD")
+            .map((cell) =>
+              nodeToMarkdown(cell)
+                .replace(/\r\n/g, "\n")
+                .replace(/\n+/g, " ")
+                .replace(/\|/g, "\\|")
+                .trim()
+            )
+        )
+        .filter((r) => r.length > 0);
+      if (matrix.length === 0) return "";
+      const colCount = Math.max(...matrix.map((r) => r.length));
+      const padRow = (r) => {
+        const out = [];
+        for (let i = 0; i < colCount; i++) out.push(r[i] || "");
+        return `| ${out.join(" | ")} |`;
+      };
+      const sep = `| ${Array(colCount).fill("---").join(" | ")} |`;
+      const lines = [padRow(matrix[0]), sep, ...matrix.slice(1).map(padRow)];
+      return `\n${lines.join("\n")}\n`;
+    }
 
     let inner = "";
     for (const child of node.childNodes) {
@@ -279,6 +316,7 @@
   }
 
   window.__geminiHarnessBridge = {
+    __version: BRIDGE_VERSION,
     setSelectors(cfg) {
       S = cfg || {};
       return true;
@@ -301,19 +339,33 @@
       let rateLimitMessage = null;
       const phrases = Array.isArray(S.rate_limit_phrases) ? S.rate_limit_phrases : [];
       if (phrases.length > 0) {
-        const bannerSels = Array.isArray(S.rate_limit_banner) && S.rate_limit_banner.length > 0
-          ? S.rate_limit_banner.join(", ")
-          : "[role='alert'], .mat-mdc-snack-bar-label, .error-message, [data-test-id='error-banner']";
-        const alertNodes = document.querySelectorAll(bannerSels);
-        for (const el of alertNodes) {
-          if (!isVisible(el)) continue;
-          const txt = (el.innerText || "").trim();
-          for (const phrase of phrases) {
-            if (txt.toLowerCase().includes(phrase.toLowerCase())) {
-              rateLimited = true;
-              rateLimitMessage = txt;
-              break;
+        const bannerSels =
+          Array.isArray(S.rate_limit_banner) && S.rate_limit_banner.length > 0
+            ? S.rate_limit_banner
+            : [
+                "[role='alert']",
+                ".mat-mdc-snack-bar-label",
+                ".error-message",
+                "[data-test-id='error-banner']",
+              ];
+        for (const sel of bannerSels) {
+          let nodes = [];
+          try {
+            nodes = Array.from(document.querySelectorAll(sel));
+          } catch (_) {
+            continue;
+          }
+          for (const el of nodes) {
+            if (!isVisible(el)) continue;
+            const txt = (el.innerText || "").trim();
+            for (const phrase of phrases) {
+              if (txt.toLowerCase().includes(phrase.toLowerCase())) {
+                rateLimited = true;
+                rateLimitMessage = txt;
+                break;
+              }
             }
+            if (rateLimited) break;
           }
           if (rateLimited) break;
         }

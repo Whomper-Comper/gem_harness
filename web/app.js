@@ -208,7 +208,7 @@ function splitTableCells(line) {
 function renderMarkdownToHtml(md) {
   const normalized = String(md || "").replace(/\r\n/g, "\n");
   const codeBlocks = [];
-  let text = normalized.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  let text = normalized.replace(/(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g, (_, _fence, lang, code) => {
     const idx = codeBlocks.length;
     const cleanLang = escapeHtml(lang || "text");
     const cleanCode = escapeHtml(code.replace(/\n$/, ""));
@@ -221,23 +221,23 @@ function renderMarkdownToHtml(md) {
   const escaped = escapeHtml(text);
   const lines = escaped.split("\n");
   const htmlParts = [];
-  let inList = false;
+  let listTag = null;
+  const closeList = () => {
+    if (listTag) {
+      htmlParts.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (/^\u0000CODEBLOCK_\d+\u0000$/.test(line)) {
-      if (inList) {
-        htmlParts.push("</ul>");
-        inList = false;
-      }
+      closeList();
       htmlParts.push(line);
       continue;
     }
     if (!line) {
-      if (inList) {
-        htmlParts.push("</ul>");
-        inList = false;
-      }
+      closeList();
       continue;
     }
 
@@ -247,10 +247,7 @@ function renderMarkdownToHtml(md) {
       i + 1 < lines.length &&
       isTableSeparatorLine(lines[i + 1].trim())
     ) {
-      if (inList) {
-        htmlParts.push("</ul>");
-        inList = false;
-      }
+      closeList();
       const headers = splitTableCells(line);
       i += 2;
       const bodyRows = [];
@@ -279,45 +276,65 @@ function renderMarkdownToHtml(md) {
     }
 
     if (line.startsWith("- ") || line.startsWith("* ")) {
-      if (!inList) {
+      if (listTag !== "ul") {
+        closeList();
         htmlParts.push("<ul>");
-        inList = true;
+        listTag = "ul";
       }
       htmlParts.push(`<li>${formatInline(line.slice(2))}</li>`);
       continue;
     }
-    if (inList) {
-      htmlParts.push("</ul>");
-      inList = false;
+    const orderedMatch = line.match(/^\d+\.\s+(.*)$/);
+    if (orderedMatch) {
+      if (listTag !== "ol") {
+        closeList();
+        htmlParts.push("<ol>");
+        listTag = "ol";
+      }
+      htmlParts.push(`<li>${formatInline(orderedMatch[1])}</li>`);
+      continue;
     }
+    closeList();
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
       const level = heading[1].length;
       htmlParts.push(`<h${level}>${formatInline(heading[2])}</h${level}>`);
     } else if (line.startsWith("&gt; ")) {
       htmlParts.push(`<blockquote>${formatInline(line.slice(5))}</blockquote>`);
+    } else if (/^-{3,}$/.test(line)) {
+      htmlParts.push("<hr>");
     } else {
       htmlParts.push(`<p>${formatInline(line)}</p>`);
     }
   }
-  if (inList) htmlParts.push("</ul>");
+  closeList();
 
   let result = htmlParts.join("\n");
   for (let i = 0; i < codeBlocks.length; i++) {
-    result = result.replace(`\u0000CODEBLOCK_${i}\u0000`, codeBlocks[i]);
+    // Use replacer callback so `$&`, `$$`, or `` $` `` in code never trigger regex backreferences
+    result = result.replace(`\u0000CODEBLOCK_${i}\u0000`, () => codeBlocks[i]);
   }
   return result;
 }
 
 function formatInline(escapedLine) {
-  return escapedLine
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+  const inlineCodes = [];
+  let text = escapedLine.replace(/`([^`]+)`/g, (_, code) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(`<code>${code}</code>`);
+    return `\u0000INLINECODE_${idx}\u0000`;
+  });
+  text = text
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
     .replace(
       /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
       '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
     );
+  for (let i = 0; i < inlineCodes.length; i++) {
+    text = text.replace(`\u0000INLINECODE_${i}\u0000`, () => inlineCodes[i]);
+  }
+  return text;
 }
 
 function setSafeMarkdown(el, markdown) {
@@ -1841,6 +1858,21 @@ document.addEventListener("click", (e) => {
     closeComposerPopovers();
   }
 });
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeComposerPopovers();
+  }
+});
+
+for (const projInput of [els.newProjName, els.newProjParent]) {
+  projInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      els.createProjBtn.click();
+    }
+  });
+}
 
 // Workspace create & self-edit bindings
 els.createProjBtn.addEventListener("click", async () => {

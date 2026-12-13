@@ -206,13 +206,14 @@ impl ToolExecutor {
             let tx_out = tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
                     if n == 0 {
                         break;
                     }
-                    let _ = tx_out.send(line.clone());
-                    line.clear();
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = tx_out.send(text);
+                    buf.clear();
                 }
             });
         }
@@ -220,24 +221,46 @@ impl ToolExecutor {
             let tx_err = tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
                     if n == 0 {
                         break;
                     }
-                    let _ = tx_err.send(line.clone());
-                    line.clear();
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = tx_err.send(text);
+                    buf.clear();
                 }
             });
         }
         drop(tx);
 
+        const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
         let on_chunk_reader = on_chunk.clone();
         let collector = tokio::spawn(async move {
             let mut combined = String::new();
+            let mut truncated = false;
             while let Some(chunk) = rx.recv().await {
-                on_chunk_reader(chunk.clone());
-                combined.push_str(&chunk);
+                if combined.len() < MAX_CAPTURED_OUTPUT_BYTES {
+                    on_chunk_reader(chunk.clone());
+                    let remaining = MAX_CAPTURED_OUTPUT_BYTES - combined.len();
+                    if chunk.len() <= remaining {
+                        combined.push_str(&chunk);
+                    } else {
+                        let mut end = remaining;
+                        while end > 0 && !chunk.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        combined.push_str(&chunk[..end]);
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            if truncated {
+                let note = "\n... [command output exceeded 2 MiB capture limit; remaining output drained] ...\n";
+                on_chunk_reader(note.to_string());
+                combined.push_str(note);
             }
             combined
         });
@@ -354,6 +377,19 @@ impl ToolExecutor {
             Ok((p, _)) => p,
             Err(e) => return ToolExecutionOutcome::failed("Invalid path", e.to_string()),
         };
+        const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&resolved)
+            && meta.len() > MAX_READ_FILE_BYTES
+        {
+            return ToolExecutionOutcome::failed(
+                format!("File too large to read directly: {path}"),
+                format!(
+                    "{} is {} bytes (exceeds 10 MiB read_file cap). Use search_files or run_command to inspect specific slices.",
+                    resolved.display(),
+                    meta.len()
+                ),
+            );
+        }
         let bytes = match std::fs::read(&resolved) {
             Ok(b) => b,
             Err(e) => {
@@ -382,13 +418,28 @@ impl ToolExecutor {
         let default_end = (start + 249).min(total.max(1));
         let end = end_line.unwrap_or(default_end).min(total);
 
-        let mut out = format!(
-            "File: {} (lines {}-{} of {})\n",
-            normalize_display_path(&resolved),
-            if total == 0 { 0 } else { start.min(total) },
-            end,
-            total
-        );
+        let mut out = if total == 0 {
+            format!(
+                "File: {} (empty file, 0 lines)\n",
+                normalize_display_path(&resolved)
+            )
+        } else if start > total || start > end {
+            format!(
+                "File: {} (requested range {}-{} is outside 1-{}; 0 lines returned)\n",
+                normalize_display_path(&resolved),
+                start,
+                end,
+                total
+            )
+        } else {
+            format!(
+                "File: {} (lines {}-{} of {})\n",
+                normalize_display_path(&resolved),
+                start,
+                end,
+                total
+            )
+        };
         if start <= total && start <= end {
             for (idx, line) in lines[start - 1..end].iter().enumerate() {
                 let line_num = start + idx;
@@ -424,6 +475,15 @@ impl ToolExecutor {
             Ok((p, _)) => p,
             Err(e) => return ToolExecutionOutcome::failed("Invalid path", e.to_string()),
         };
+        if resolved.is_dir() {
+            return ToolExecutionOutcome::failed(
+                format!("Target is a directory: {path}"),
+                format!(
+                    "Cannot write file to {}: path is an existing directory",
+                    resolved.display()
+                ),
+            );
+        }
 
         let existed = resolved.exists();
         let original_bytes = if existed {

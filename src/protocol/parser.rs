@@ -278,12 +278,42 @@ fn parse_tool_block(
         return;
     }
 
-    let parsed_val = serde_json::from_str::<Value>(trimmed).or_else(|first_err| {
-        let repaired = repair_json(trimmed);
-        serde_json::from_str::<Value>(&repaired).map_err(|_| first_err)
-    });
+    let parsed_items: Result<Vec<Value>, serde_json::Error> =
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Array(arr)) => Ok(arr),
+            Ok(other) => Ok(vec![other]),
+            Err(first_err) => {
+                let repaired = repair_json(trimmed);
+                match serde_json::from_str::<Value>(&repaired) {
+                    Ok(Value::Array(arr)) => Ok(arr),
+                    Ok(other) => Ok(vec![other]),
+                    Err(_) => {
+                        // Support multiple concatenated JSON tool objects (NDJSON) inside one fence
+                        let stream =
+                            serde_json::Deserializer::from_str(&repaired).into_iter::<Value>();
+                        let mut multi = Vec::new();
+                        let mut stream_ok = true;
+                        for entry in stream {
+                            match entry {
+                                Ok(Value::Array(arr)) => multi.extend(arr),
+                                Ok(val) => multi.push(val),
+                                Err(_) => {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if stream_ok && !multi.is_empty() {
+                            Ok(multi)
+                        } else {
+                            Err(first_err)
+                        }
+                    }
+                }
+            }
+        };
 
-    let value = match parsed_val {
+    let items = match parsed_items {
         Ok(v) => v,
         Err(e) => {
             if explicit {
@@ -291,11 +321,6 @@ fn parse_tool_block(
             }
             return;
         }
-    };
-
-    let items: Vec<Value> = match value {
-        Value::Array(arr) => arr,
-        other => vec![other],
     };
 
     for item in items {
@@ -360,15 +385,16 @@ fn parse_tool_block(
     }
 }
 
-/// Best-effort repair for two very common LLM JSON mistakes on Windows:
+/// Best-effort repair for three very common LLM JSON mistakes on Windows:
 /// 1) Unescaped backslashes in Windows paths inside JSON strings (`"C:\Users\..."`).
-/// 2) Trailing commas before `}` or `]`.
+/// 2) Raw unescaped newlines/tabs inside JSON string values.
+/// 3) Trailing commas before `}` or `]`.
 fn repair_json(input: &str) -> String {
-    let fixed_escapes = repair_unescaped_backslashes(input);
+    let fixed_escapes = repair_string_literals(input);
     strip_trailing_commas(&fixed_escapes)
 }
 
-fn repair_unescaped_backslashes(input: &str) -> String {
+fn repair_string_literals(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len() + 16);
     let mut in_string = false;
@@ -388,6 +414,22 @@ fn repair_unescaped_backslashes(input: &str) -> String {
         if c == '"' {
             in_string = false;
             out.push(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '\n' {
+            out.push_str("\\n");
+            i += 1;
+            continue;
+        }
+        if c == '\r' {
+            out.push_str("\\r");
+            i += 1;
+            continue;
+        }
+        if c == '\t' {
+            out.push_str("\\t");
             i += 1;
             continue;
         }
