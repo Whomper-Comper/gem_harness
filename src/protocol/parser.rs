@@ -148,8 +148,13 @@ pub fn parse_response(raw: &str) -> ParsedResponse {
             let body = body_lines.join("\n");
             let lang_lower = lang.to_ascii_lowercase();
             let is_explicit = lang_lower == "antigravity-tool" || lang_lower == "antigravity_tool";
-            let is_fallback_candidate =
-                lang_lower == "json" || lang_lower.is_empty() || lang_lower == "code";
+            // Gemini renders unrecognized fence languages (such as `antigravity-tool`) under
+            // generic or localized UI labels like `Snippet`, `Code`, `Plain`, `Trecho`, etc.
+            // Allow strict JSON tool-call fallback on any fence that is not a doc/diff block.
+            let is_fallback_candidate = !matches!(
+                lang_lower.as_str(),
+                "md" | "markdown" | "diff" | "patch" | "html" | "xml"
+            );
 
             if is_explicit {
                 parse_tool_block(&body, true, &mut tool_calls, &mut parse_errors);
@@ -170,6 +175,24 @@ pub fn parse_response(raw: &str) -> ParsedResponse {
                 prose_lines.push((*line).to_string());
             }
         } else {
+            let candidate = lines[i]
+                .trim()
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .map(str::trim)
+                .unwrap_or_else(|| lines[i].trim());
+            if candidate.starts_with('{')
+                && candidate.ends_with('}')
+                && looks_like_tool_json(candidate)
+            {
+                let before_calls = tool_calls.len();
+                let mut ignored_errs = Vec::new();
+                parse_tool_block(candidate, false, &mut tool_calls, &mut ignored_errs);
+                if tool_calls.len() > before_calls {
+                    i += 1;
+                    continue;
+                }
+            }
             prose_lines.push(lines[i].to_string());
             i += 1;
         }

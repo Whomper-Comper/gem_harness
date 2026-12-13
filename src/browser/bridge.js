@@ -55,6 +55,20 @@
         .replace(/copy\s*code/gi, "")
         .trim();
       const firstToken = raw.split(/\s+/)[0] || "";
+      const lower = firstToken.toLowerCase();
+      // Gemini renders unknown fence tags (like ```antigravity-tool) with generic UI labels
+      // such as "Snippet" or "Code snippet"; normalize those to an empty fence language.
+      if (
+        lower === "snippet" ||
+        lower === "code" ||
+        lower === "plain" ||
+        lower === "plaintext" ||
+        lower === "text" ||
+        lower === "trecho" ||
+        lower === "fragmento"
+      ) {
+        return "";
+      }
       if (firstToken && /^[A-Za-z0-9_+-]{1,32}$/.test(firstToken)) {
         return firstToken;
       }

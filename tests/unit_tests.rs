@@ -75,6 +75,28 @@ Now running a tool via json fence:
 }
 
 #[test]
+fn parser_catches_gemini_snippet_fence_and_standalone_json_tool_calls() {
+    let snippet_raw = "```Snippet\n{\"tool\": \"write_file\", \"path\": \"hello.txt\", \"content\": \"hello world\\n\", \"dangerous\": false}\n```";
+    let parsed = parse_response(snippet_raw);
+    assert!(parsed.parse_errors.is_empty());
+    assert_eq!(parsed.tool_calls.len(), 1);
+    match &parsed.tool_calls[0].kind {
+        ToolKind::WriteFile { path, content } => {
+            assert_eq!(path, "hello.txt");
+            assert_eq!(content, "hello world\n");
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+    assert!(parsed.prose.is_empty());
+
+    // Standalone inline/bare JSON tool call fallback
+    let inline_raw = "Creating file now:\n`{\"tool\": \"write_file\", \"path\": \"a.txt\", \"content\": \"ok\"}`";
+    let parsed_inline = parse_response(inline_raw);
+    assert_eq!(parsed_inline.tool_calls.len(), 1);
+    assert_eq!(parsed_inline.prose, "Creating file now:");
+}
+
+#[test]
 fn parser_repairs_windows_backslashes_and_trailing_commas() {
     let raw = r#"
 ```antigravity-tool
