@@ -1,5 +1,9 @@
+use crate::quota::{
+    QuotaLimits, QuotaSummary, SessionQuotaStats, TierQuotaStatus, calc_pct, estimate_tokens,
+    tier_display_label,
+};
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -15,6 +19,10 @@ pub struct SessionRecord {
     pub turn_count: i64,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub reasoning_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +34,54 @@ pub struct MessageRecord {
     pub internal: bool,
     pub attachments_json: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub thoughts: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub path: String,
+    pub name: String,
+    pub last_used_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CooldownRecord {
+    pub tier: String,
+    pub until: String,
+    pub reason: Option<String>,
+}
+
+const SESSION_COLS: &str = "id, title, workspace_root, gemini_chat_url, turn_count, created_at, updated_at, model_name, reasoning_level";
+const MESSAGE_COLS: &str =
+    "id, session_id, role, content, internal, attachments_json, created_at, thoughts";
+
+fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        workspace_root: row.get(2)?,
+        gemini_chat_url: row.get(3)?,
+        turn_count: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        model_name: row.get(7)?,
+        reasoning_level: row.get(8)?,
+    })
+}
+
+fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+    Ok(MessageRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        role: row.get(2)?,
+        content: row.get(3)?,
+        internal: row.get::<_, i64>(4)? != 0,
+        attachments_json: row.get(5)?,
+        created_at: row.get(6)?,
+        thoughts: row.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,8 +238,45 @@ impl Store {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS workspaces (
+                path TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                last_used_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quota_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                tier TEXT NOT NULL,
+                model_label TEXT,
+                kind TEXT NOT NULL,
+                input_chars INTEGER NOT NULL DEFAULT 0,
+                output_chars INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_quota_events_time ON quota_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_quota_events_session ON quota_events(session_id);
+
+            CREATE TABLE IF NOT EXISTS model_cooldowns (
+                tier TEXT PRIMARY KEY,
+                until TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
+
+        // Idempotent column migrations for databases created by v0.1
+        add_column_if_missing(&conn, "sessions", "model_name", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "reasoning_level", "TEXT")?;
+        add_column_if_missing(&conn, "messages", "thoughts", "TEXT")?;
         Ok(())
     }
 
@@ -197,6 +290,8 @@ impl Store {
             turn_count: 0,
             created_at: now.clone(),
             updated_at: now,
+            model_name: None,
+            reasoning_level: None,
         };
         let conn = self.conn.lock().expect("store lock poisoned");
         conn.execute(
@@ -217,21 +312,10 @@ impl Store {
 
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>> {
         let conn = self.conn.lock().expect("store lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, workspace_root, gemini_chat_url, turn_count, created_at, updated_at
-             FROM sessions ORDER BY updated_at DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(SessionRecord {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                workspace_root: row.get(2)?,
-                gemini_chat_url: row.get(3)?,
-                turn_count: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions ORDER BY updated_at DESC"
+        ))?;
+        let rows = stmt.query_map([], map_session)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -241,24 +325,28 @@ impl Store {
 
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRecord>> {
         let conn = self.conn.lock().expect("store lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, workspace_root, gemini_chat_url, turn_count, created_at, updated_at
-             FROM sessions WHERE id = ?1",
-        )?;
-        let res = stmt
-            .query_row(params![id], |row| {
-                Ok(SessionRecord {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    workspace_root: row.get(2)?,
-                    gemini_chat_url: row.get(3)?,
-                    turn_count: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
-                })
-            })
-            .optional()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"
+        ))?;
+        let res = stmt.query_row(params![id], map_session).optional()?;
         Ok(res)
+    }
+
+    pub fn update_session_model(
+        &self,
+        id: &str,
+        model_name: Option<&str>,
+        reasoning_level: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "UPDATE sessions
+             SET model_name = COALESCE(?1, model_name),
+                 reasoning_level = COALESCE(?2, reasoning_level)
+             WHERE id = ?3",
+            params![model_name, reasoning_level, id],
+        )?;
+        Ok(())
     }
 
     pub fn update_session_url(&self, id: &str, url: &str) -> Result<()> {
@@ -320,6 +408,18 @@ impl Store {
         internal: bool,
         attachments_json: Option<String>,
     ) -> Result<MessageRecord> {
+        self.add_message_with_thoughts(session_id, role, content, internal, attachments_json, None)
+    }
+
+    pub fn add_message_with_thoughts(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        internal: bool,
+        attachments_json: Option<String>,
+        thoughts: Option<String>,
+    ) -> Result<MessageRecord> {
         let now = Utc::now().to_rfc3339();
         let rec = MessageRecord {
             id: Uuid::new_v4().to_string(),
@@ -329,11 +429,12 @@ impl Store {
             internal,
             attachments_json,
             created_at: now.clone(),
+            thoughts: thoughts.filter(|t| !t.trim().is_empty()),
         };
         let conn = self.conn.lock().expect("store lock poisoned");
         conn.execute(
-            "INSERT INTO messages (id, session_id, role, content, internal, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, session_id, role, content, internal, attachments_json, created_at, thoughts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 rec.id,
                 rec.session_id,
@@ -341,7 +442,8 @@ impl Store {
                 rec.content,
                 if rec.internal { 1 } else { 0 },
                 rec.attachments_json,
-                rec.created_at
+                rec.created_at,
+                rec.thoughts
             ],
         )?;
         conn.execute(
@@ -358,24 +460,14 @@ impl Store {
     ) -> Result<Vec<MessageRecord>> {
         let conn = self.conn.lock().expect("store lock poisoned");
         let sql = if include_internal {
-            "SELECT id, session_id, role, content, internal, attachments_json, created_at
-             FROM messages WHERE session_id = ?1 ORDER BY rowid ASC"
+            format!("SELECT {MESSAGE_COLS} FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")
         } else {
-            "SELECT id, session_id, role, content, internal, attachments_json, created_at
-             FROM messages WHERE session_id = ?1 AND internal = 0 ORDER BY rowid ASC"
+            format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE session_id = ?1 AND internal = 0 ORDER BY rowid ASC"
+            )
         };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(MessageRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                role: row.get(2)?,
-                content: row.get(3)?,
-                internal: row.get::<_, i64>(4)? != 0,
-                attachments_json: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![session_id], map_message)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -699,4 +791,269 @@ impl Store {
         }
         Ok(out)
     }
+
+    pub fn upsert_workspace(&self, path: &str, name: &str) -> Result<WorkspaceRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO workspaces (path, name, last_used_at, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+                 name = excluded.name,
+                 last_used_at = excluded.last_used_at",
+            params![path, name, now, now],
+        )?;
+        let rec = conn.query_row(
+            "SELECT path, name, last_used_at, created_at FROM workspaces WHERE path = ?1",
+            params![path],
+            |row| {
+                Ok(WorkspaceRecord {
+                    path: row.get(0)?,
+                    name: row.get(1)?,
+                    last_used_at: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT path, name, last_used_at, created_at
+             FROM workspaces ORDER BY last_used_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WorkspaceRecord {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                last_used_at: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn get_quota_limits(&self) -> QuotaLimits {
+        if let Ok(Some(raw)) = self.get_app_setting("quota_limits")
+            && let Ok(parsed) = serde_json::from_str::<QuotaLimits>(&raw)
+        {
+            return parsed;
+        }
+        QuotaLimits::default()
+    }
+
+    pub fn save_quota_limits(&self, limits: &QuotaLimits) -> Result<()> {
+        let raw = serde_json::to_string(limits)?;
+        self.set_app_setting("quota_limits", &raw)
+    }
+
+    pub fn record_quota_event(
+        &self,
+        session_id: Option<&str>,
+        tier: &str,
+        model_label: Option<&str>,
+        kind: &str,
+        input_chars: usize,
+        output_chars: usize,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO quota_events (session_id, tier, model_label, kind, input_chars, output_chars, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                tier,
+                model_label,
+                kind,
+                input_chars as i64,
+                output_chars as i64,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_cooldown(
+        &self,
+        tier: &str,
+        until_rfc3339: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO model_cooldowns (tier, until, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tier) DO UPDATE SET
+                 until = excluded.until,
+                 reason = excluded.reason,
+                 created_at = excluded.created_at",
+            params![tier, until_rfc3339, reason, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_cooldown(&self, tier: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute("DELETE FROM model_cooldowns WHERE tier = ?1", params![tier])?;
+        Ok(())
+    }
+
+    pub fn reset_quota_counters(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute("DELETE FROM quota_events", [])?;
+        conn.execute("DELETE FROM model_cooldowns", [])?;
+        Ok(())
+    }
+
+    pub fn get_quota_summary(
+        &self,
+        active_session_id: Option<&str>,
+        active_tier: &str,
+    ) -> Result<QuotaSummary> {
+        let limits = self.get_quota_limits();
+        let now = Utc::now();
+        let since_3h = (now - Duration::hours(3)).to_rfc3339();
+        let since_24h = (now - Duration::hours(24)).to_rfc3339();
+        let now_str = now.to_rfc3339();
+
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let _ = conn.execute(
+            "DELETE FROM model_cooldowns WHERE until <= ?1",
+            params![now_str],
+        );
+
+        let mut tiers = Vec::new();
+        for tier in ["pro", "thinking", "fast"] {
+            let used_3h: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_events WHERE tier = ?1 AND created_at >= ?2",
+                    params![tier, since_3h],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let used_24h: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_events WHERE tier = ?1 AND created_at >= ?2",
+                    params![tier, since_24h],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            let cd: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT until, reason FROM model_cooldowns WHERE tier = ?1 AND until > ?2",
+                    params![tier, now_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+
+            let lim = limits.limit_for(tier);
+            let u3 = used_3h.max(0) as u32;
+            let u24 = used_24h.max(0) as u32;
+            tiers.push(TierQuotaStatus {
+                tier: tier.to_string(),
+                label: tier_display_label(tier).to_string(),
+                used_3h: u3,
+                limit_3h: lim.per_3h,
+                used_24h: u24,
+                limit_24h: lim.per_24h,
+                pct_3h: calc_pct(u3, lim.per_3h),
+                pct_24h: calc_pct(u24, lim.per_24h),
+                cooldown_until: cd.as_ref().map(|x| x.0.clone()),
+                cooldown_reason: cd.and_then(|x| x.1),
+            });
+        }
+
+        let mut session_stats = SessionQuotaStats::default();
+        if let Some(sid) = active_session_id {
+            let user_turns: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_events WHERE session_id = ?1 AND kind = 'user'",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let tool_turns: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_events WHERE session_id = ?1 AND kind != 'user'",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let (in_chars, out_chars): (i64, i64) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(input_chars), 0), COALESCE(SUM(output_chars), 0)
+                     FROM quota_events WHERE session_id = ?1",
+                    params![sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+
+            session_stats = SessionQuotaStats {
+                user_turns: user_turns.max(0) as u32,
+                tool_loop_turns: tool_turns.max(0) as u32,
+                est_input_tokens: estimate_tokens(in_chars.max(0) as usize),
+                est_output_tokens: estimate_tokens(out_chars.max(0) as usize),
+            };
+        }
+
+        Ok(QuotaSummary {
+            plan: limits.plan,
+            warn_threshold_pct: limits.warn_threshold_pct,
+            active_tier: active_tier.to_string(),
+            tiers,
+            session: session_stats,
+        })
+    }
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_type: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for c in cols {
+        if c?.eq_ignore_ascii_case(column) {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+        [],
+    )?;
+    Ok(())
 }

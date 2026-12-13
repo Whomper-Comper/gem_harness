@@ -96,8 +96,11 @@ mod imp {
 
     pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
         unsafe {
-            let proc_handle =
-                OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let proc_handle = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
             if proc_handle.is_null() {
                 return true; // Process no longer exists
             }

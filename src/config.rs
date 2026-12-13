@@ -4,19 +4,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SafetyMode {
     /// Automatically runs normal commands and workspace edits, pausing whenever
     /// Gemini flags `dangerous: true` / `[DANGEROUS]` OR local safety rules match.
+    #[default]
     FullAutoDangerGuard,
     /// Automatically runs read-only tools and workspace file edits, prompting for
     /// non-allowlisted shell commands and any high-risk operations.
     SafeAuto,
-}
-
-impl Default for SafetyMode {
-    fn default() -> Self {
-        Self::FullAutoDangerGuard
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +32,9 @@ pub struct HarnessConfig {
     pub open_app_window: bool,
     pub gemini_url: String,
     pub no_browser_autostart: bool,
+    pub allow_self_edit: bool,
+    pub max_instruction_chars: usize,
+    pub default_reasoning: String,
 }
 
 impl Default for HarnessConfig {
@@ -57,6 +56,9 @@ impl Default for HarnessConfig {
             open_app_window: false,
             gemini_url: "https://gemini.google.com/app".to_string(),
             no_browser_autostart: false,
+            allow_self_edit: false,
+            max_instruction_chars: 24_000,
+            default_reasoning: "medium".to_string(),
         }
     }
 }
@@ -76,9 +78,13 @@ struct PartialFileConfig {
     safety_mode: Option<SafetyMode>,
     open_app_window: Option<bool>,
     gemini_url: Option<String>,
+    allow_self_edit: Option<bool>,
+    max_instruction_chars: Option<usize>,
+    default_reasoning: Option<String>,
 }
 
 impl HarnessConfig {
+    #[allow(clippy::too_many_arguments)]
     pub fn load_with_overrides(
         workspace_override: Option<PathBuf>,
         port_override: Option<u16>,
@@ -89,17 +95,17 @@ impl HarnessConfig {
         open_app_window: bool,
         gemini_url_override: Option<String>,
         no_browser_autostart: bool,
+        allow_self_edit_override: bool,
     ) -> Result<Self> {
         let mut cfg = Self::default();
 
         // 1. Load global config in %LOCALAPPDATA%\gemini-harness\config.toml if present
         let global_cfg_path = cfg.data_dir.join("config.toml");
-        if global_cfg_path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&global_cfg_path) {
-                if let Ok(parsed) = toml::from_str::<PartialFileConfig>(&raw) {
-                    cfg.apply_partial(parsed);
-                }
-            }
+        if global_cfg_path.exists()
+            && let Ok(raw) = std::fs::read_to_string(&global_cfg_path)
+            && let Ok(parsed) = toml::from_str::<PartialFileConfig>(&raw)
+        {
+            cfg.apply_partial(parsed);
         }
 
         // Apply workspace override early so we can check workspace-local config
@@ -110,13 +116,15 @@ impl HarnessConfig {
         // 2. Load optional workspace-local config if user created one
         for candidate in [
             cfg.workspace_root.join(".gemini-harness.toml"),
-            cfg.workspace_root.join(".gemini-harness").join("config.toml"),
+            cfg.workspace_root
+                .join(".gemini-harness")
+                .join("config.toml"),
         ] {
             if candidate.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&candidate) {
-                    if let Ok(parsed) = toml::from_str::<PartialFileConfig>(&raw) {
-                        cfg.apply_partial(parsed);
-                    }
+                if let Ok(raw) = std::fs::read_to_string(&candidate)
+                    && let Ok(parsed) = toml::from_str::<PartialFileConfig>(&raw)
+                {
+                    cfg.apply_partial(parsed);
                 }
                 break;
             }
@@ -145,6 +153,9 @@ impl HarnessConfig {
             cfg.gemini_url = url;
         }
         cfg.no_browser_autostart = no_browser_autostart;
+        if allow_self_edit_override {
+            cfg.allow_self_edit = true;
+        }
 
         if cfg.chrome_path.is_none() {
             cfg.chrome_path = detect_browser_path();
@@ -197,6 +208,15 @@ impl HarnessConfig {
         }
         if let Some(v) = p.gemini_url {
             self.gemini_url = v;
+        }
+        if let Some(v) = p.allow_self_edit {
+            self.allow_self_edit = v;
+        }
+        if let Some(v) = p.max_instruction_chars {
+            self.max_instruction_chars = v;
+        }
+        if let Some(v) = p.default_reasoning {
+            self.default_reasoning = v;
         }
     }
 

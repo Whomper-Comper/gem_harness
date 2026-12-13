@@ -168,9 +168,61 @@
     }
   }
 
+  function extractThoughtsFromResponse(respEl) {
+    const containers = queryAllFirst(S.thought_container, respEl);
+    if (!containers || containers.length === 0) return "";
+    const parts = [];
+    for (const c of containers) {
+      const target = firstMatch(S.thought_content, c, false) || c;
+      const clone = target.cloneNode(true);
+      const codeExcludes = (S.exclude_containers || []).filter(
+        (sel) =>
+          sel.includes("code-block") ||
+          sel.includes("header-formatted") ||
+          sel.includes("copy-button") ||
+          sel.includes("mat-icon")
+      );
+      for (const sel of codeExcludes) {
+        try {
+          clone.querySelectorAll(sel).forEach((el) => el.remove());
+        } catch (_) {}
+      }
+      if (Array.isArray(S.thought_header)) {
+        for (const sel of S.thought_header) {
+          try {
+            clone.querySelectorAll(sel).forEach((el) => el.remove());
+          } catch (_) {}
+        }
+      }
+      const md = nodeToMarkdown(clone)
+        .replace(/\r\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (md) parts.push(md);
+    }
+    return parts.join("\n\n").trim();
+  }
+
   function extractResponseElement(respEl) {
-    // Prefer markdown body container inside model-response
-    let target = firstMatch(S.response_markdown, respEl, false) || respEl;
+    const thoughts = extractThoughtsFromResponse(respEl);
+
+    // Prefer markdown body container inside model-response (making sure not to pick one inside thoughts)
+    let target = null;
+    if (Array.isArray(S.response_markdown)) {
+      for (const sel of S.response_markdown) {
+        try {
+          for (const candidate of respEl.querySelectorAll(sel)) {
+            if (!candidate.closest("model-thoughts, .model-thoughts, .thought-container, [data-test-id='model-thoughts'], thoughts-container")) {
+              target = candidate;
+              break;
+            }
+          }
+          if (target) break;
+        } catch (_) {}
+      }
+    }
+    if (!target) target = respEl;
+
     const clone = target.cloneNode(true);
     // Strip excluded thinking/decoration containers before walking, EXCEPT keep
     // code-block header detection working inside nodeToMarkdown by removing non-code excludes first
@@ -195,7 +247,21 @@
           firstMatch(S.response_action_bar, respEl.parentElement, true)
       );
 
-    return { text: md, hasActionBar };
+    return { text: md, thoughts, hasActionBar };
+  }
+
+  function readActiveModelLabel() {
+    const labelEl = firstMatch(S.model_picker_active_label, document, true);
+    if (labelEl) {
+      const txt = (labelEl.innerText || labelEl.textContent || "").trim();
+      if (txt) return txt.split("\n")[0].trim();
+    }
+    const trig = firstMatch(S.model_picker_trigger, document, true);
+    if (trig) {
+      const txt = (trig.innerText || trig.textContent || trig.getAttribute("aria-label") || "").trim();
+      if (txt) return txt.split("\n")[0].trim();
+    }
+    return "";
   }
 
   window.__geminiHarnessBridge = {
@@ -221,9 +287,10 @@
       let rateLimitMessage = null;
       const phrases = Array.isArray(S.rate_limit_phrases) ? S.rate_limit_phrases : [];
       if (phrases.length > 0) {
-        const alertNodes = document.querySelectorAll(
-          "[role='alert'], .mat-mdc-snack-bar-label, .error-message, [data-test-id='error-banner']"
-        );
+        const bannerSels = Array.isArray(S.rate_limit_banner) && S.rate_limit_banner.length > 0
+          ? S.rate_limit_banner.join(", ")
+          : "[role='alert'], .mat-mdc-snack-bar-label, .error-message, [data-test-id='error-banner']";
+        const alertNodes = document.querySelectorAll(bannerSels);
         for (const el of alertNodes) {
           if (!isVisible(el)) continue;
           const txt = (el.innerText || "").trim();
@@ -246,6 +313,7 @@
         rateLimitMessage,
         isStreaming: Boolean(stopEl),
         responseCount: responses.length,
+        activeModel: readActiveModelLabel(),
       };
     },
 
@@ -276,9 +344,28 @@
       const el = firstMatch(S.composer, document, true);
       if (!el) return 0;
       if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
-        return (el.value || "").length;
+        return (el.value || "").trim().length;
       }
-      return (el.innerText || el.textContent || "").length;
+      return (el.innerText || el.textContent || "").trim().length;
+    },
+
+    notifyComposerInput() {
+      const el = firstMatch(S.composer, document, true);
+      if (!el) return false;
+      el.focus();
+      const val = el.tagName === "TEXTAREA" || el.tagName === "INPUT"
+        ? el.value || ""
+        : el.innerText || el.textContent || "";
+      try {
+        el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: val }));
+      } catch (_) {}
+      try {
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: val }));
+      } catch (_) {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
     },
 
     insertTextFallback(text) {
@@ -369,6 +456,7 @@
       if (count === 0) {
         return {
           text: "",
+          thoughts: "",
           hasActionBar: false,
           isStreaming: Boolean(stopEl),
           responseCount: 0,
@@ -378,9 +466,125 @@
       const extracted = extractResponseElement(responses[targetIdx]);
       return {
         text: extracted.text,
+        thoughts: extracted.thoughts || "",
         hasActionBar: extracted.hasActionBar,
         isStreaming: Boolean(stopEl),
         responseCount: count,
+      };
+    },
+
+    async listModels() {
+      const activeBefore = readActiveModelLabel();
+      const trigger = firstMatch(S.model_picker_trigger, document, true);
+      if (!trigger) {
+        return {
+          activeModel: activeBefore || "Gemini Web",
+          options: activeBefore
+            ? [{ id: activeBefore, label: activeBefore, description: "", selected: true }]
+            : [],
+        };
+      }
+
+      let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+      let openedMenu = false;
+      if (optionsEls.length === 0) {
+        trigger.click();
+        openedMenu = true;
+        await new Promise((r) => setTimeout(r, 180));
+        optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+      }
+
+      const activeNow = readActiveModelLabel() || activeBefore;
+      const options = [];
+      const seen = new Set();
+
+      for (const el of optionsEls) {
+        const lines = (el.innerText || el.textContent || "")
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (lines.length === 0) continue;
+        const label = lines[0];
+        const description = lines.slice(1).join(" — ");
+        const id = el.getAttribute("data-test-id") || el.getAttribute("data-value") || label;
+        if (seen.has(label.toLowerCase())) continue;
+        seen.add(label.toLowerCase());
+        const ariaChecked = el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true" || el.classList.contains("selected") || el.classList.contains("is-selected");
+        const selected = ariaChecked || (activeNow && label.toLowerCase() === activeNow.toLowerCase());
+        options.push({ id, label, description, selected: Boolean(selected) });
+      }
+
+      if (openedMenu) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+        const menu = firstMatch(S.model_picker_menu, document, true);
+        if (menu && isVisible(menu)) {
+          trigger.click();
+        }
+      }
+
+      return {
+        activeModel: readActiveModelLabel() || activeNow || "Gemini Web",
+        options,
+      };
+    },
+
+    async selectModel(query, reasoningLevel) {
+      const q = String(query || "").trim().toLowerCase();
+      const rLevel = String(reasoningLevel || "").trim().toLowerCase();
+      let matched = false;
+
+      if (q) {
+        const trigger = firstMatch(S.model_picker_trigger, document, true);
+        if (trigger) {
+          let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+          if (optionsEls.length === 0) {
+            trigger.click();
+            await new Promise((r) => setTimeout(r, 180));
+            optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+          }
+
+          let target = optionsEls.find((el) => {
+            const id = (el.getAttribute("data-test-id") || el.getAttribute("data-value") || "").toLowerCase();
+            const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+            const firstLine = (txt.split("\n")[0] || "").trim();
+            return id === q || firstLine === q;
+          });
+          if (!target) {
+            target = optionsEls.find((el) => {
+              const id = (el.getAttribute("data-test-id") || el.getAttribute("data-value") || "").toLowerCase();
+              const txt = (el.innerText || el.textContent || "").toLowerCase();
+              return id.includes(q) || txt.includes(q);
+            });
+          }
+
+          if (target) {
+            target.click();
+            matched = true;
+            await new Promise((r) => setTimeout(r, 160));
+          } else {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+          }
+        }
+      }
+
+      if (rLevel) {
+        const toggle = firstMatch(S.reasoning_toggle, document, true);
+        if (toggle) {
+          const pressed = toggle.getAttribute("aria-pressed") === "true" || toggle.classList.contains("active");
+          const wantDeep = rLevel === "deep" || rLevel === "high" || rLevel === "thinking";
+          if (wantDeep !== pressed) {
+            toggle.click();
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        } else if (!q && (rLevel === "deep" || rLevel === "fast")) {
+          // If no dedicated reasoning toggle exists and no explicit model was requested, leave active model intact
+        }
+      }
+
+      return {
+        matched: q ? matched : true,
+        activeModel: readActiveModelLabel() || "Gemini Web",
+        reasoningLevel: rLevel || null,
       };
     },
   };

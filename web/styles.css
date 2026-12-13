@@ -1512,3 +1512,410 @@ dialog.modal-dialog::backdrop {
     width: auto;
   }
 }
+
+/* v0.2 Feature Additions (matching existing pure-black Antigravity palette) */
+
+.ws-branch-badge {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.protected-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: #1a150b;
+  border: 1px solid #3c2f14;
+  color: var(--amber-stat);
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+/* Upward Popovers from Composer Toolbar */
+.popover-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.upward-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  min-width: 250px;
+  max-width: 340px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-popover {
+  min-width: 295px;
+}
+
+.popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.popover-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.popover-options {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.model-opt-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-opt-btn:hover {
+  background: var(--bg-pill);
+  color: var(--text-primary);
+}
+
+.model-opt-btn.selected {
+  background: var(--bg-pill);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.model-opt-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Quota Meter Pill & Progress Bars */
+.quota-chip.quota-warn {
+  color: var(--amber-stat);
+}
+
+.quota-chip.quota-crit {
+  color: var(--red-stat);
+}
+
+.quota-tiers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-tier-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.quota-tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+}
+
+.quota-bars-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.quota-bar-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.quota-bar-track {
+  height: 5px;
+  border-radius: 3px;
+  background: #1a1a20;
+  overflow: hidden;
+}
+
+.quota-bar-fill {
+  height: 100%;
+  background: var(--blue-action);
+}
+
+.quota-bar-fill.warn {
+  background: var(--amber-stat);
+}
+
+.quota-bar-fill.crit {
+  background: var(--red-stat);
+}
+
+.quota-cooldown-tag {
+  font-size: 11px;
+  color: var(--red-stat);
+}
+
+.quota-session-box {
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Collapsible Reasoning / Thought Dropdowns (<details class="thought-card">) */
+.thought-card {
+  border-radius: 8px;
+  background: #0b0b0e;
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.thought-card summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.thought-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.thought-card summary:hover {
+  background: var(--bg-code);
+  color: var(--text-secondary);
+}
+
+.thought-card summary::before {
+  content: "";
+  inline-size: 0.75em;
+  block-size: 0.75em;
+  flex-shrink: 0;
+  background-color: var(--text-muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M3.2 5.5a.75.75 0 0 1 1.06 0L8 9.24l3.74-3.74a.75.75 0 1 1 1.06 1.06l-4.27 4.27a.75.75 0 0 1-1.06 0L3.2 6.56a.75.75 0 0 1 0-1.06z'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.thought-card[open] > summary::before {
+  rotate: 0deg;
+}
+
+.thought-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--blue-action);
+  animation: pulseFade 1.1s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes pulseFade {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.thought-body {
+  padding: 9px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: #09090b;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* Markdown Tables inside Prose */
+.md-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  max-inline-size: 100%;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+}
+
+.prose-body table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+}
+
+.prose-body thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.prose-body th,
+.prose-body td {
+  padding: 7px 11px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+}
+
+.prose-body th:last-child,
+.prose-body td:last-child {
+  border-right: none;
+}
+
+.prose-body tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.prose-body th {
+  background: var(--bg-code-header);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.prose-body td {
+  color: var(--text-secondary);
+}
+
+/* Upgraded Workspace & Rules Modals */
+dialog.modal-wide {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.inline-field-row {
+  display: flex;
+  gap: 8px;
+}
+
+.dialog-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.recent-ws-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.ws-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ws-list-item:hover {
+  background: var(--bg-pill);
+  color: var(--text-primary);
+}
+
+.ws-list-item.active {
+  border-color: var(--blue-action);
+  color: var(--text-primary);
+}
+
+.create-proj-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.3fr;
+  gap: 8px;
+}
+
+.create-proj-checks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.rules-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 12px 0 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  height: 32px;
+}
+
+.rules-textarea {
+  margin-top: 8px;
+  min-height: 200px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.rules-actions {
+  justify-content: space-between;
+}
+
+.rules-actions-right {
+  display: flex;
+  gap: 8px;
+}
+

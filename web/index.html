@@ -37,13 +37,19 @@
         <div class="breadcrumbs">
           <button type="button" id="workspace-btn" class="crumb-ws" title="Change workspace directory">
             <span id="workspace-name">workspace</span>
+            <span id="workspace-git-badge" class="ws-branch-badge mono hidden"></span>
           </button>
+          <span id="protected-repo-badge" class="protected-badge hidden" title="Active workspace is gemini-harness (self-repo protection enabled)">Protected Repo</span>
           <span class="crumb-sep" aria-hidden="true">/</span>
           <span id="active-conv-title" class="crumb-title truncate">New Conversation</span>
         </div>
 
         <div class="topbar-actions">
           <span id="turn-counter" class="topbar-meta mono hidden">0/25</span>
+
+          <button type="button" id="topbar-rules-btn" class="browser-pill" title="Inspect & edit Global and Workspace AGENTS.md rules">
+            <span id="topbar-rules-label">Rules (0)</span>
+          </button>
 
           <button type="button" id="browser-pill-btn" class="browser-pill" title="Click to toggle Show / Hide Chrome window">
             <span id="browser-dot" class="status-dot dot-muted" aria-hidden="true"></span>
@@ -96,6 +102,14 @@
               </svg>
               <span>Protocol</span>
             </button>
+
+            <button type="button" id="nav-rules-btn" class="nav-row">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3 2.5h7.5L13 5v8.5H3v-11Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                <path d="M5.5 7h5M5.5 9.8h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+              </svg>
+              <span id="nav-rules-label">Rules (0)</span>
+            </button>
           </nav>
         </div>
 
@@ -136,6 +150,14 @@
 
         <!-- Bottom Floating Antigravity Composer -->
         <div class="composer-outer">
+          <details id="live-thought-card" class="thought-card live-thought hidden" open>
+            <summary>
+              <span class="thought-pulse-dot" aria-hidden="true"></span>
+              <span id="live-thought-label" class="thought-title">Thinking…</span>
+            </summary>
+            <div id="live-thought-body" class="thought-body prose-body scroller"></div>
+          </details>
+
           <div id="streaming-bar" class="streaming-bar hidden">
             <span class="spinner-ring" aria-hidden="true"></span>
             <span id="streaming-label" class="streaming-label">Thinking...</span>
@@ -175,11 +197,52 @@
                 <input type="file" id="file-picker" multiple hidden>
                 <button type="button" id="attach-btn" class="toolbar-icon-btn" title="Attach local files" aria-label="Attach files">+</button>
 
-                <button type="button" id="composer-browser-toggle" class="toolbar-chip" title="Toggle headless / visible Chrome window">
-                  <span id="composer-model-label">Gemini Web</span>
-                  <span id="composer-mode-sub" class="toolbar-sub">Headless</span>
-                  <span class="caret" aria-hidden="true">&#x2304;</span>
-                </button>
+                <!-- 1. Model Picker Pill + Upward Popover -->
+                <div class="popover-anchor">
+                  <button type="button" id="model-picker-btn" class="toolbar-chip" title="Select Gemini model" aria-haspopup="true" aria-expanded="false">
+                    <span id="model-picker-label">Gemini Web</span>
+                    <span class="caret" aria-hidden="true">&#x25BE;</span>
+                  </button>
+                  <div id="model-popover" class="upward-popover hidden" role="dialog" aria-label="Select Gemini model">
+                    <div class="popover-head">
+                      <span>Gemini Model</span>
+                      <button type="button" id="refresh-models-btn" class="flat-btn flat-btn-xs">Refresh Models</button>
+                    </div>
+                    <div id="model-options-list" class="popover-options scroller"></div>
+                  </div>
+                </div>
+
+                <!-- 2. Reasoning Effort Pill -->
+                <label class="policy-select-wrap" title="Reasoning effort directive">
+                  <select id="reasoning-select" class="toolbar-select" aria-label="Reasoning effort">
+                    <option value="fast">Fast</option>
+                    <option value="medium" selected>Balanced</option>
+                    <option value="deep">Deep Think</option>
+                  </select>
+                </label>
+
+                <!-- 3. Quota Meter Pill + Upward Popover -->
+                <div class="popover-anchor">
+                  <button type="button" id="quota-pill-btn" class="toolbar-chip quota-chip" title="View rolling 3h / 24h Gemini usage &amp; plan limits" aria-haspopup="true" aria-expanded="false">
+                    <span id="quota-pill-dot" class="status-dot dot-ready" aria-hidden="true"></span>
+                    <span id="quota-pill-label" class="mono">Pro 0/50</span>
+                  </button>
+                  <div id="quota-popover" class="upward-popover quota-popover hidden" role="dialog" aria-label="Gemini quota tracker">
+                    <div class="popover-head">
+                      <span>Quota &amp; Cooldowns</span>
+                      <select id="quota-plan-select" class="toolbar-select" aria-label="Gemini plan preset">
+                        <option value="free">Free</option>
+                        <option value="ai_pro">AI Pro</option>
+                        <option value="ai_ultra">AI Ultra</option>
+                      </select>
+                    </div>
+                    <div id="quota-tiers-list" class="quota-tiers-list"></div>
+                    <div id="quota-session-stats" class="quota-session-box mono"></div>
+                    <div class="popover-foot">
+                      <button type="button" id="quota-reset-btn" class="flat-btn flat-btn-xs">Reset Counters</button>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div class="composer-tools-right">
@@ -245,12 +308,41 @@
   </div>
 
   <!-- Native Modal Dialog: Settings & Workspace -->
-  <dialog id="workspace-dialog" class="modal-dialog" closedby="any" aria-labelledby="workspace-dialog-title">
-    <h1 id="workspace-dialog-title" class="dialog-title">Workspace &amp; Session Settings</h1>
-    <p class="dialog-desc">Configure the local workspace root and inspect the bound Gemini web session.</p>
+  <dialog id="workspace-dialog" class="modal-dialog modal-wide" closedby="any" aria-labelledby="workspace-dialog-title">
+    <h1 id="workspace-dialog-title" class="dialog-title">Workspace &amp; Project Switcher</h1>
+    <p class="dialog-desc">Switch workspaces, scaffold a clean project folder, or inspect the bound Gemini web session.</p>
     <form method="dialog" id="workspace-form">
-      <label class="field-label" for="workspace-input">Workspace directory</label>
-      <input type="text" id="workspace-input" class="text-input mono" required autofocus>
+      <label class="field-label" for="workspace-input">Active workspace directory</label>
+      <div class="inline-field-row">
+        <input type="text" id="workspace-input" class="text-input mono" required autofocus>
+        <button type="submit" value="save" class="flat-btn flat-btn-primary">Switch</button>
+      </div>
+
+      <div id="recent-workspaces-wrap" class="dialog-section">
+        <div class="field-label">Recent workspaces</div>
+        <div id="recent-workspaces-list" class="recent-ws-list scroller"></div>
+      </div>
+
+      <div id="self-repo-guard-row" class="settings-row hidden">
+        <div>
+          <div class="settings-label">Unlock Self-Editing (gemini-harness)</div>
+          <div class="settings-sub">Allow mutating tools inside the harness source repository without Danger Guard prompts</div>
+        </div>
+        <input type="checkbox" id="allow-self-edit-toggle" class="native-check">
+      </div>
+
+      <div class="dialog-section">
+        <div class="field-label">Create New Project</div>
+        <div class="create-proj-grid">
+          <input type="text" id="new-proj-name" class="text-input" placeholder="my-new-app">
+          <input type="text" id="new-proj-parent" class="text-input mono" placeholder="Parent folder">
+        </div>
+        <div class="create-proj-checks">
+          <label class="check-inline"><input type="checkbox" id="new-proj-git" class="native-check" checked> <span>git init</span></label>
+          <label class="check-inline"><input type="checkbox" id="new-proj-agents" class="native-check" checked> <span>Create AGENTS.md</span></label>
+          <button type="button" id="create-proj-btn" class="flat-btn">Create &amp; Open</button>
+        </div>
+      </div>
 
       <div class="settings-row">
         <div>
@@ -264,10 +356,34 @@
 
       <div id="workspace-error" class="form-error" aria-live="polite"></div>
       <div class="dialog-actions">
-        <button type="button" id="workspace-cancel-btn" class="flat-btn">Cancel</button>
-        <button type="submit" value="save" class="flat-btn flat-btn-primary">Save</button>
+        <button type="button" id="workspace-cancel-btn" class="flat-btn">Close</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Global & Workspace AGENTS.md Inspector / Editor -->
+  <dialog id="rules-dialog" class="modal-dialog modal-wide" closedby="any" aria-labelledby="rules-dialog-title">
+    <h1 id="rules-dialog-title" class="dialog-title">AGENTS.md &amp; Instruction Layers</h1>
+    <p class="dialog-desc" id="rules-summary-desc">Discovered global and workspace instruction rules injected on Turn 1.</p>
+
+    <div id="rules-layers-list" class="recent-ws-list scroller"></div>
+
+    <div class="rules-tabs" role="tablist">
+      <button type="button" id="rules-tab-global" class="tab-btn active" data-scope="global">Global AGENTS.md</button>
+      <button type="button" id="rules-tab-workspace" class="tab-btn" data-scope="workspace">Workspace AGENTS.md</button>
+    </div>
+
+    <div class="settings-meta mono" id="rules-target-path">~/.antigravity/AGENTS.md</div>
+    <textarea id="rules-editor-textarea" class="text-input mono rules-textarea scroller" rows="10" placeholder="# Agent Instructions"></textarea>
+
+    <div id="rules-status-msg" class="form-error" aria-live="polite"></div>
+    <div class="dialog-actions rules-actions">
+      <button type="button" id="rules-template-btn" class="flat-btn">Insert Starter Template</button>
+      <div class="rules-actions-right">
+        <button type="button" id="rules-close-btn" class="flat-btn">Close</button>
+        <button type="button" id="rules-save-btn" class="flat-btn flat-btn-primary">Save</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- Native Modal Dialog: Launch Token Unlock -->

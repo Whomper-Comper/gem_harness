@@ -14,6 +14,26 @@ const MOCK_GEMINI_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Mock Gemini</title></head>
 <body>
+  <div id="topbar">
+    <button data-test-id="bard-mode-menu-button" id="model-menu-btn" type="button">
+      <span class="logo-pill-label-container" id="active-model-label">2.5 Flash</span>
+    </button>
+    <div class="mat-mdc-menu-panel" role="menu" id="model-menu" style="display:none;border:1px solid #555;padding:6px;">
+      <button data-test-id="bard-mode-option-flash" role="menuitemradio" aria-checked="true" type="button">
+        2.5 Flash
+        <div>Fast everyday help</div>
+      </button>
+      <button data-test-id="bard-mode-option-pro" role="menuitemradio" aria-checked="false" type="button">
+        2.5 Pro
+        <div>Reasoning, math &amp; code</div>
+      </button>
+      <button data-test-id="bard-mode-option-thinking" role="menuitemradio" aria-checked="false" type="button">
+        Deep Think
+        <div>Multi-step complex reasoning</div>
+      </button>
+    </div>
+  </div>
+
   <div id="chat-history"></div>
 
   <div id="composer-wrap">
@@ -38,6 +58,28 @@ const MOCK_GEMINI_HTML: &str = r#"<!doctype html>
 
     let pendingFiles = [];
     let turn = 0;
+
+    const modelMenuBtn = document.getElementById("model-menu-btn");
+    const modelMenu = document.getElementById("model-menu");
+    const activeModelLabel = document.getElementById("active-model-label");
+
+    modelMenuBtn.addEventListener("click", () => {
+      modelMenu.style.display = modelMenu.style.display === "none" ? "block" : "none";
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") modelMenu.style.display = "none";
+    });
+    for (const optBtn of modelMenu.querySelectorAll("button[role='menuitemradio']")) {
+      optBtn.addEventListener("click", () => {
+        for (const b of modelMenu.querySelectorAll("button[role='menuitemradio']")) {
+          b.setAttribute("aria-checked", "false");
+        }
+        optBtn.setAttribute("aria-checked", "true");
+        const firstLine = (optBtn.innerText || optBtn.textContent || "").trim().split("\n")[0].trim();
+        activeModelLabel.textContent = firstLine;
+        modelMenu.style.display = "none";
+      });
+    }
 
     uploadBtn.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => {
@@ -169,6 +211,16 @@ async fn mock_gemini_e2e_full_agent_loop_with_headless_chrome() {
     let snap = browser.start(true, Some(mock_url)).await.unwrap();
     assert!(snap.headless);
 
+    // Verify model listing & switching in headless Chrome via CDP
+    let models_before = browser.list_models().await.unwrap();
+    assert_eq!(models_before.active_model, "2.5 Flash");
+    assert_eq!(models_before.options.len(), 3);
+
+    let switched = browser.select_model("2.5 Pro", Some("deep")).await.unwrap();
+    assert!(switched.matched);
+    assert_eq!(switched.active_model, "2.5 Pro");
+    let _ = store.update_session_model(&session.id, Some(&switched.active_model), Some("medium"));
+
     let executor = ToolExecutor::new(store.clone(), logs, artifacts, 30);
     let orchestrator = AgentOrchestrator::new(
         store.clone(),
@@ -178,7 +230,8 @@ async fn mock_gemini_e2e_full_agent_loop_with_headless_chrome() {
         10,
         14_000,
         SafetyMode::FullAutoDangerGuard,
-    );
+    )
+    .with_policy(tmp.path().join("data"), false, 24_000, "medium".to_string());
 
     // 3. Run full 3-turn agent loop end-to-end
     let summary = orchestrator
@@ -231,7 +284,39 @@ async fn mock_gemini_e2e_full_agent_loop_with_headless_chrome() {
     // Verify raw bootstrap & [TOOL_RESULTS] are marked internal=true and hidden from default timeline
     let visible_msgs = store.list_messages(&session.id, false).unwrap();
     let all_msgs = store.list_messages(&session.id, true).unwrap();
-    assert!(visible_msgs.iter().all(|m| !m.content.contains("[TOOL_RESULTS]")));
-    assert!(visible_msgs.iter().all(|m| !m.content.contains("Antigravity Gemini Harness")));
+    assert!(
+        visible_msgs
+            .iter()
+            .all(|m| !m.content.contains("[TOOL_RESULTS]"))
+    );
+    assert!(
+        visible_msgs
+            .iter()
+            .all(|m| !m.content.contains("Antigravity Gemini Harness"))
+    );
     assert!(all_msgs.len() > visible_msgs.len());
+
+    // Verify <model-thoughts> text was captured separately on Turn 1 assistant message while decoy rm -rf was not executed
+    let turn1_asst = visible_msgs
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("expected visible assistant message");
+    assert!(
+        turn1_asst
+            .thoughts
+            .as_deref()
+            .unwrap_or("")
+            .contains("Thinking about stuff"),
+        "Expected thoughts captured on assistant message, got: {:?}",
+        turn1_asst.thoughts
+    );
+
+    // Verify quota summary recorded 1 user turn + 2 tool-loop turns on active "pro" tier
+    let quota = store.get_quota_summary(Some(&session.id), "pro").unwrap();
+    assert_eq!(quota.session.user_turns, 1);
+    assert_eq!(quota.session.tool_loop_turns, 2);
+    let pro_tier = quota.tiers.iter().find(|t| t.tier == "pro").unwrap();
+    assert_eq!(pro_tier.used_3h, 3);
+    assert!(quota.session.est_input_tokens > 0);
+    assert!(quota.session.est_output_tokens > 0);
 }

@@ -1,13 +1,15 @@
 use crate::agent::events::{
     AgentState, AgentStatusSnapshot, ApprovalDecision, PendingApproval, ServerEvent,
 };
-use crate::browser::BrowserManager;
-use crate::config::{SafetyMode, normalize_display_path};
+use crate::browser::{BrowserManager, BrowserStatus};
+use crate::config::{SafetyMode, default_data_dir, normalize_display_path};
 use crate::protocol::{
-    ToolResultEnvelope, build_bootstrap_prompt, format_tool_results, parse_response,
+    PromptContext, ToolResultEnvelope, build_bootstrap_prompt_rich, format_tool_results,
+    parse_response,
 };
+use crate::quota::{normalize_model_tier, parse_cooldown_until};
 use crate::store::{SessionRecord, Store, ToolExecutionRecord};
-use crate::tools::{SafetyDecision, ToolExecutor, evaluate_safety};
+use crate::tools::{SafetyDecision, ToolExecutor, evaluate_safety_with_policy};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use serde::Serialize;
@@ -46,6 +48,10 @@ pub struct AgentOrchestrator {
     events_tx: broadcast::Sender<ServerEvent>,
     max_auto_turns: usize,
     max_tool_result_bytes: usize,
+    max_instruction_chars: usize,
+    data_dir: PathBuf,
+    default_reasoning: String,
+    allow_self_edit: Arc<RwLock<bool>>,
     safety_mode: Arc<RwLock<SafetyMode>>,
     runtime: Arc<Mutex<RuntimeState>>,
 }
@@ -76,6 +82,10 @@ impl AgentOrchestrator {
             events_tx,
             max_auto_turns,
             max_tool_result_bytes,
+            max_instruction_chars: 24_000,
+            data_dir: default_data_dir(),
+            default_reasoning: "medium".to_string(),
+            allow_self_edit: Arc::new(RwLock::new(false)),
             safety_mode: Arc::new(RwLock::new(safety_mode)),
             runtime: Arc::new(Mutex::new(RuntimeState {
                 active_session_id: initial_session_id,
@@ -87,6 +97,28 @@ impl AgentOrchestrator {
                 pending_approvals: HashMap::new(),
             })),
         }
+    }
+
+    pub fn with_policy(
+        mut self,
+        data_dir: PathBuf,
+        allow_self_edit: bool,
+        max_instruction_chars: usize,
+        default_reasoning: String,
+    ) -> Self {
+        self.data_dir = data_dir;
+        self.allow_self_edit = Arc::new(RwLock::new(allow_self_edit));
+        self.max_instruction_chars = max_instruction_chars;
+        self.default_reasoning = default_reasoning;
+        self
+    }
+
+    pub async fn allow_self_edit(&self) -> bool {
+        *self.allow_self_edit.read().await
+    }
+
+    pub async fn set_allow_self_edit(&self, allow: bool) {
+        *self.allow_self_edit.write().await = allow;
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
@@ -151,11 +183,7 @@ impl AgentOrchestrator {
         Ok(session)
     }
 
-    pub async fn resolve_approval(
-        &self,
-        call_id: &str,
-        decision: ApprovalDecision,
-    ) -> Result<()> {
+    pub async fn resolve_approval(&self, call_id: &str, decision: ApprovalDecision) -> Result<()> {
         let entry = {
             let mut rt = self.runtime.lock().await;
             rt.pending_approvals.remove(call_id)
@@ -330,21 +358,46 @@ impl AgentOrchestrator {
         };
 
         // Store clean user prompt
-        let user_msg = self.store.add_message(
-            &session.id,
-            "user",
-            &prompt,
-            false,
-            attachments_json,
-        )?;
+        let user_msg =
+            self.store
+                .add_message(&session.id, "user", &prompt, false, attachments_json)?;
         self.emit(ServerEvent::MessageAdded { message: user_msg });
 
         // Prepend system bootstrap on Turn 1 (stored as internal for Raw Protocol view)
         let mut outbound_text = if is_first_turn {
-            let bootstrapped = build_bootstrap_prompt(&workspace_root, &prompt);
-            let raw_msg = self
-                .store
-                .add_message(&session.id, "system_bootstrap", &bootstrapped, true, None)?;
+            let safety_mode = self.safety_mode().await;
+            let allow_self_edit = self.allow_self_edit().await;
+            let browser_snap = self.browser.snapshot().await;
+            let active_model_opt = session
+                .model_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let bm = browser_snap.active_model.trim();
+                    if bm.is_empty() { None } else { Some(bm) }
+                });
+            let reasoning_str = session
+                .reasoning_level
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.default_reasoning);
+            let ctx = PromptContext {
+                workspace_root: &workspace_root,
+                data_dir: &self.data_dir,
+                safety_mode,
+                reasoning_level: reasoning_str,
+                model_name: active_model_opt,
+                allow_self_edit,
+                max_instruction_chars: self.max_instruction_chars,
+            };
+            let bootstrapped = build_bootstrap_prompt_rich(&ctx, &prompt);
+            let raw_msg = self.store.add_message(
+                &session.id,
+                "system_bootstrap",
+                &bootstrapped,
+                true,
+                None,
+            )?;
             self.emit(ServerEvent::MessageAdded { message: raw_msg });
             bootstrapped
         } else {
@@ -388,22 +441,31 @@ impl AgentOrchestrator {
                 Ok(c) => c,
                 Err(e) => {
                     let snap = self.browser.snapshot().await;
+                    self.record_cooldown_if_rate_limited(&session, &snap);
                     self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
                     return Err(e);
                 }
             };
 
-            // Stream response until completion
+            // Stream thoughts + answer until completion
             let this_for_stream = self.clone();
             let sid_for_stream = session.id.clone();
-            let raw_response = match self
+            let this_for_thought = self.clone();
+            let sid_for_thought = session.id.clone();
+            let turn_output = match self
                 .browser
-                .wait_for_response(
+                .wait_for_response_full(
                     prev_count,
                     move |partial| {
                         this_for_stream.emit(ServerEvent::StreamingDelta {
                             session_id: sid_for_stream.clone(),
                             text: partial,
+                        });
+                    },
+                    move |thought_partial| {
+                        this_for_thought.emit(ServerEvent::ThinkingDelta {
+                            session_id: sid_for_thought.clone(),
+                            thoughts: thought_partial,
                         });
                     },
                     cancel_rx.clone(),
@@ -413,6 +475,7 @@ impl AgentOrchestrator {
                 Ok(r) => r,
                 Err(e) => {
                     let snap = self.browser.snapshot().await;
+                    self.record_cooldown_if_rate_limited(&session, &snap);
                     self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
                     if *cancel_rx.borrow() {
                         self.set_state(
@@ -432,18 +495,52 @@ impl AgentOrchestrator {
                 }
             };
 
-            // Clear streaming indicator
+            let raw_response = turn_output.text;
+            let raw_thoughts = turn_output.thoughts;
+
+            // Clear streaming & live thinking indicators
             self.emit(ServerEvent::StreamingDelta {
                 session_id: session.id.clone(),
                 text: String::new(),
             });
+            self.emit(ServerEvent::ThinkingDelta {
+                session_id: session.id.clone(),
+                thoughts: String::new(),
+            });
+
+            // Record quota event & broadcast updated summary
+            {
+                let snap = self.browser.snapshot().await;
+                let model_label = if !snap.active_model.trim().is_empty() {
+                    snap.active_model.clone()
+                } else {
+                    session
+                        .model_name
+                        .clone()
+                        .unwrap_or_else(|| "Gemini Web".to_string())
+                };
+                let tier = self.resolve_active_tier(&session, &model_label);
+                let kind = if auto_turn == 0 { "user" } else { "tool_loop" };
+                let out_chars = raw_response.len() + raw_thoughts.len();
+                let _ = self.store.record_quota_event(
+                    Some(&session.id),
+                    tier,
+                    Some(&model_label),
+                    kind,
+                    outbound_text.len(),
+                    out_chars,
+                );
+                if let Ok(quota) = self.store.get_quota_summary(Some(&session.id), tier) {
+                    self.emit(ServerEvent::QuotaUpdated { quota });
+                }
+            }
 
             // Persist chat URL (critical after Turn 1 when /app becomes /app/<id>)
-            if let Some(current_url) = self.browser.get_current_url().await {
-                if session.gemini_chat_url.as_deref() != Some(current_url.as_str()) {
-                    let _ = self.store.update_session_url(&session.id, &current_url);
-                    session.gemini_chat_url = Some(current_url);
-                }
+            if let Some(current_url) = self.browser.get_current_url().await
+                && session.gemini_chat_url.as_deref() != Some(current_url.as_str())
+            {
+                let _ = self.store.update_session_url(&session.id, &current_url);
+                session.gemini_chat_url = Some(current_url);
             }
             if let Ok(tc) = self.store.increment_session_turn(&session.id) {
                 session.turn_count = tc;
@@ -453,21 +550,29 @@ impl AgentOrchestrator {
             });
 
             // Record raw assistant response for Raw Protocol tab
-            let raw_asst = self
-                .store
-                .add_message(&session.id, "assistant_raw", &raw_response, true, None)?;
+            let raw_asst = self.store.add_message_with_thoughts(
+                &session.id,
+                "assistant_raw",
+                &raw_response,
+                true,
+                None,
+                Some(raw_thoughts.clone()),
+            )?;
             self.emit(ServerEvent::MessageAdded { message: raw_asst });
 
-            // Parse prose and structured tool calls
+            // Parse prose and structured tool calls (thoughts remain strictly excluded from tool parser)
             let parsed = parse_response(&raw_response);
-            if !parsed.prose.is_empty() {
-                final_prose = parsed.prose.clone();
-                let visible_msg = self.store.add_message(
+            if !parsed.prose.is_empty() || !raw_thoughts.trim().is_empty() {
+                if !parsed.prose.is_empty() {
+                    final_prose = parsed.prose.clone();
+                }
+                let visible_msg = self.store.add_message_with_thoughts(
                     &session.id,
                     "assistant",
                     &parsed.prose,
                     false,
                     None,
+                    Some(raw_thoughts),
                 )?;
                 self.emit(ServerEvent::MessageAdded {
                     message: visible_msg,
@@ -491,15 +596,12 @@ impl AgentOrchestrator {
                     "Paused after reaching max_auto_turns ({}). Send a follow-up message to continue.",
                     self.max_auto_turns
                 );
-                let notice = self.store.add_message(&session.id, "system", &msg, false, None)?;
+                let notice = self
+                    .store
+                    .add_message(&session.id, "system", &msg, false, None)?;
                 self.emit(ServerEvent::MessageAdded { message: notice });
-                self.set_state(
-                    &session.id,
-                    AgentState::Paused,
-                    auto_turn,
-                    Some(msg),
-                )
-                .await;
+                self.set_state(&session.id, AgentState::Paused, auto_turn, Some(msg))
+                    .await;
                 return Ok(RunSummary {
                     turns_executed: auto_turn,
                     final_state: AgentState::Paused,
@@ -523,7 +625,9 @@ impl AgentOrchestrator {
                 }
 
                 let mode = self.safety_mode().await;
-                let safety = evaluate_safety(call, &workspace_root, mode);
+                let allow_self_edit = self.allow_self_edit().await;
+                let safety =
+                    evaluate_safety_with_policy(call, &workspace_root, mode, allow_self_edit);
                 let needs_approval = safety.requires_approval();
 
                 let mut exec_rec = ToolExecutionRecord {
@@ -636,7 +740,8 @@ impl AgentOrchestrator {
                             .filter(|s| !s.trim().is_empty())
                             .map(|s| format!(" User note: {s}"))
                             .unwrap_or_default();
-                        let deny_out = format!("User denied execution of {}.{}", call.kind.name(), note_str);
+                        let deny_out =
+                            format!("User denied execution of {}.{}", call.kind.name(), note_str);
                         let _ = self.store.update_tool_execution(
                             &exec_rec.id,
                             "denied",
@@ -726,14 +831,14 @@ impl AgentOrchestrator {
                     execution: exec_rec,
                 });
 
-                if let Some(ref snap_id) = outcome.snapshot_id {
-                    if let Ok(Some(snap)) = self.store.get_snapshot(snap_id) {
-                        self.emit(ServerEvent::FileDiff {
-                            session_id: session.id.clone(),
-                            call_id: call.call_id.clone(),
-                            snapshot: snap,
-                        });
-                    }
+                if let Some(ref snap_id) = outcome.snapshot_id
+                    && let Ok(Some(snap)) = self.store.get_snapshot(snap_id)
+                {
+                    self.emit(ServerEvent::FileDiff {
+                        session_id: session.id.clone(),
+                        call_id: call.call_id.clone(),
+                        snapshot: snap,
+                    });
                 }
 
                 if let Some(artifact) = outcome.delivered_artifact {
@@ -797,15 +902,12 @@ impl AgentOrchestrator {
 
             if repeated_error_paused {
                 let msg = "Paused: the exact same tool call failed 3 times in a row. Review the error and send guidance to continue.".to_string();
-                let notice = self.store.add_message(&session.id, "system", &msg, false, None)?;
+                let notice = self
+                    .store
+                    .add_message(&session.id, "system", &msg, false, None)?;
                 self.emit(ServerEvent::MessageAdded { message: notice });
-                self.set_state(
-                    &session.id,
-                    AgentState::Paused,
-                    auto_turn + 1,
-                    Some(msg),
-                )
-                .await;
+                self.set_state(&session.id, AgentState::Paused, auto_turn + 1, Some(msg))
+                    .await;
                 return Ok(RunSummary {
                     turns_executed: auto_turn + 1,
                     final_state: AgentState::Paused,
@@ -814,7 +916,7 @@ impl AgentOrchestrator {
             }
 
             auto_turn += 1;
-            let include_drift_reminder = auto_turn % 8 == 0;
+            let include_drift_reminder = auto_turn.is_multiple_of(8);
             let auto_reply = format_tool_results(
                 &results,
                 &parsed.parse_errors,
@@ -824,9 +926,9 @@ impl AgentOrchestrator {
             );
 
             // Store raw auto-reply as internal so default UI stays clean
-            let reply_msg = self
-                .store
-                .add_message(&session.id, "tool_reply", &auto_reply, true, None)?;
+            let reply_msg =
+                self.store
+                    .add_message(&session.id, "tool_reply", &auto_reply, true, None)?;
             self.emit(ServerEvent::MessageAdded { message: reply_msg });
 
             outbound_text = auto_reply;
@@ -854,5 +956,38 @@ impl AgentOrchestrator {
             max_auto_turns: self.max_auto_turns,
             detail,
         });
+    }
+
+    fn resolve_active_tier(&self, session: &SessionRecord, model_label: &str) -> &'static str {
+        let reasoning = session
+            .reasoning_level
+            .as_deref()
+            .unwrap_or(&self.default_reasoning)
+            .to_ascii_lowercase();
+        if reasoning == "deep" || reasoning == "thinking" {
+            "thinking"
+        } else if reasoning == "fast" && model_label == "Gemini Web" {
+            "fast"
+        } else {
+            normalize_model_tier(model_label)
+        }
+    }
+
+    fn record_cooldown_if_rate_limited(
+        &self,
+        session: &SessionRecord,
+        snap: &crate::browser::BrowserSnapshot,
+    ) {
+        if let BrowserStatus::RateLimited(ref msg) = snap.status {
+            let tier = self.resolve_active_tier(session, &snap.active_model);
+            if let Some(until) = parse_cooldown_until(msg, Utc::now()) {
+                let _ = self
+                    .store
+                    .set_cooldown(tier, &until.to_rfc3339(), Some(msg));
+                if let Ok(quota) = self.store.get_quota_summary(Some(&session.id), tier) {
+                    self.emit(ServerEvent::QuotaUpdated { quota });
+                }
+            }
+        }
     }
 }

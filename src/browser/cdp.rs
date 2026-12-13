@@ -192,10 +192,7 @@ impl CdpClient {
             return Err(anyhow!("JS exception: {desc}"));
         }
 
-        let value = res
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let value = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
         serde_json::from_value(value).context("Failed to deserialize JS eval result")
     }
 
@@ -213,6 +210,25 @@ impl CdpClient {
             self.send_command("Input.insertText", json!({ "text": chunk }))
                 .await?;
             start = end;
+        }
+        Ok(())
+    }
+
+    /// Dispatches a trusted CDP Enter keypress (`keyDown` + `keyUp`) for headless submit fallback.
+    pub async fn dispatch_enter(&self) -> Result<()> {
+        for event_type in ["keyDown", "keyUp"] {
+            let mut params = json!({
+                "type": event_type,
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            });
+            if event_type == "keyDown" {
+                params["text"] = json!("\r");
+                params["unmodifiedText"] = json!("\r");
+            }
+            self.send_command("Input.dispatchKeyEvent", params).await?;
         }
         Ok(())
     }
@@ -290,9 +306,7 @@ async fn http_get_localhost(port: u16, path: &str) -> Result<String> {
     .await
     .context("Timed out connecting to CDP HTTP endpoint")??;
 
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
 
     // Chrome's DevTools HTTP server often keeps HTTP/1.1 sockets open even when

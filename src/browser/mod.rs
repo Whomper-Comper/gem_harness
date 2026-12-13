@@ -35,6 +35,40 @@ pub struct BrowserSnapshot {
     pub status: BrowserStatus,
     pub current_url: String,
     pub debug_port: Option<u16>,
+    #[serde(default)]
+    pub active_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListSnapshot {
+    pub active_model: String,
+    pub options: Vec<ModelOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelectOutcome {
+    pub matched: bool,
+    pub active_model: String,
+    pub reasoning_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeminiTurnOutput {
+    pub text: String,
+    pub thoughts: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,15 +79,18 @@ struct BridgeState {
     needs_login: bool,
     rate_limited: bool,
     rate_limit_message: Option<String>,
-    #[allow(dead_code)]
     is_streaming: bool,
     response_count: usize,
+    #[serde(default)]
+    active_model: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtractedResponse {
     text: String,
+    #[serde(default)]
+    thoughts: String,
     has_action_bar: bool,
     is_streaming: bool,
     response_count: usize,
@@ -74,6 +111,8 @@ struct BrowserInner {
     status: BrowserStatus,
     current_url: String,
     debug_port: Option<u16>,
+    active_model: String,
+    cached_models: Vec<ModelOption>,
     child: Option<Child>,
     job: Option<ProcessJob>,
     cdp: Option<CdpClient>,
@@ -102,6 +141,8 @@ impl BrowserManager {
                 status: BrowserStatus::Stopped,
                 current_url: default_url,
                 debug_port: None,
+                active_model: "Gemini Web".to_string(),
+                cached_models: Vec::new(),
                 child: None,
                 job: None,
                 cdp: None,
@@ -111,11 +152,16 @@ impl BrowserManager {
 
     pub async fn snapshot(&self) -> BrowserSnapshot {
         let g = self.inner.lock().await;
+        Self::make_snapshot(&g)
+    }
+
+    fn make_snapshot(g: &BrowserInner) -> BrowserSnapshot {
         BrowserSnapshot {
             headless: g.headless,
             status: g.status.clone(),
             current_url: g.current_url.clone(),
             debug_port: g.debug_port,
+            active_model: g.active_model.clone(),
         }
     }
 
@@ -214,23 +260,13 @@ impl BrowserManager {
         let _ = Self::ensure_bridge_inner(&g).await;
         let _ = Self::refresh_health_inner(&mut g).await;
 
-        Ok(BrowserSnapshot {
-            headless: g.headless,
-            status: g.status.clone(),
-            current_url: g.current_url.clone(),
-            debug_port: g.debug_port,
-        })
+        Ok(Self::make_snapshot(&g))
     }
 
     pub async fn stop(&self) -> BrowserSnapshot {
         let mut g = self.inner.lock().await;
         Self::stop_inner(&mut g).await;
-        BrowserSnapshot {
-            headless: g.headless,
-            status: g.status.clone(),
-            current_url: g.current_url.clone(),
-            debug_port: g.debug_port,
-        }
+        Self::make_snapshot(&g)
     }
 
     async fn stop_inner(g: &mut BrowserInner) {
@@ -286,12 +322,7 @@ impl BrowserManager {
         tokio::time::sleep(Duration::from_millis(700)).await;
         let _ = Self::ensure_bridge_inner(&g).await;
         let _ = Self::refresh_health_inner(&mut g).await;
-        Ok(BrowserSnapshot {
-            headless: g.headless,
-            status: g.status.clone(),
-            current_url: g.current_url.clone(),
-            debug_port: g.debug_port,
-        })
+        Ok(Self::make_snapshot(&g))
     }
 
     pub async fn new_chat(&self) -> Result<BrowserSnapshot> {
@@ -305,20 +336,10 @@ impl BrowserManager {
     pub async fn inspect_health(&self) -> Result<BrowserSnapshot> {
         let mut g = self.inner.lock().await;
         if g.cdp.is_none() {
-            return Ok(BrowserSnapshot {
-                headless: g.headless,
-                status: g.status.clone(),
-                current_url: g.current_url.clone(),
-                debug_port: g.debug_port,
-            });
+            return Ok(Self::make_snapshot(&g));
         }
         Self::refresh_health_inner(&mut g).await?;
-        Ok(BrowserSnapshot {
-            headless: g.headless,
-            status: g.status.clone(),
-            current_url: g.current_url.clone(),
-            debug_port: g.debug_port,
-        })
+        Ok(Self::make_snapshot(&g))
     }
 
     pub async fn get_current_url(&self) -> Option<String> {
@@ -397,7 +418,14 @@ impl BrowserManager {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
-        // 4. Click Send
+        // Notify reactive Angular/Quill listeners before clicking Send (critical in headless mode)
+        let _: bool = cdp
+            .eval_js("window.__geminiHarnessBridge.notifyComposerInput()")
+            .await
+            .unwrap_or(false);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 4. Click Send and verify within 1200ms that dispatch succeeded
         let sent: bool = cdp
             .eval_js("window.__geminiHarnessBridge.clickSend()")
             .await?;
@@ -405,15 +433,59 @@ impl BrowserManager {
             return Err(anyhow!("Could not click Send button in Gemini composer"));
         }
 
+        let mut dispatched =
+            Self::verify_dispatch_inner(&g, prev_count, Duration::from_millis(1200)).await;
+        if !dispatched {
+            // Retry with trusted CDP Input.dispatchKeyEvent Enter
+            let _: Result<bool> = cdp
+                .eval_js("window.__geminiHarnessBridge.notifyComposerInput()")
+                .await;
+            let _ = cdp.dispatch_enter().await;
+            dispatched =
+                Self::verify_dispatch_inner(&g, prev_count, Duration::from_millis(1200)).await;
+        }
+        if !dispatched {
+            return Err(anyhow!(
+                "Message remained stuck in Gemini composer after Send click and Enter retry. Check login or selectors.json."
+            ));
+        }
+
         g.status = BrowserStatus::Ready;
         Ok(prev_count)
+    }
+
+    async fn verify_dispatch_inner(g: &BrowserInner, prev_count: usize, timeout: Duration) -> bool {
+        let Some(cdp) = g.cdp.as_ref() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let rem_len: usize = cdp
+                .eval_js("window.__geminiHarnessBridge.composerTextLength()")
+                .await
+                .unwrap_or(1);
+            if rem_len == 0 {
+                return true;
+            }
+            if let Ok(st) = Self::inspect_bridge_state_inner(g).await
+                && (st.is_streaming || st.response_count > prev_count)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     async fn upload_files_inner(g: &BrowserInner, files: &[PathBuf]) -> Result<()> {
         let cdp = g.cdp.as_ref().ok_or_else(|| anyhow!("CDP not connected"))?;
         let file_strings: Vec<String> = files
             .iter()
-            .map(|p| strip_verbatim_prefix(p.clone()).to_string_lossy().into_owned())
+            .map(|p| {
+                strip_verbatim_prefix(p.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
 
         // Try file chooser dialog interception first (matches Gemini's lazy '+' menu)
@@ -433,10 +505,8 @@ impl BrowserManager {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(remaining, events.recv()).await {
                     Ok(Ok(ev)) if ev.method == "Page.fileChooserOpened" => {
-                        let backend_node_id = ev
-                            .params
-                            .get("backendNodeId")
-                            .and_then(|v| v.as_i64());
+                        let backend_node_id =
+                            ev.params.get("backendNodeId").and_then(|v| v.as_i64());
                         if let Some(bid) = backend_node_id {
                             cdp.set_file_input_files(&file_strings, Some(bid), None)
                                 .await?;
@@ -496,14 +566,32 @@ impl BrowserManager {
         &self,
         prev_count: usize,
         on_stream: F,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<String>
     where
         F: Fn(String) + Send + Sync,
     {
+        let out = self
+            .wait_for_response_full(prev_count, on_stream, |_| {}, cancel_rx)
+            .await?;
+        Ok(out.text)
+    }
+
+    pub async fn wait_for_response_full<F, FT>(
+        &self,
+        prev_count: usize,
+        on_stream: F,
+        on_thought: FT,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<GeminiTurnOutput>
+    where
+        F: Fn(String) + Send + Sync,
+        FT: Fn(String) + Send + Sync,
+    {
         let start = Instant::now();
         let max_wait = Duration::from_secs(300);
         let mut last_text = String::new();
+        let mut last_thoughts = String::new();
         let mut last_change = Instant::now();
         let mut saw_response = false;
 
@@ -527,6 +615,9 @@ impl BrowserManager {
                 let _ = Self::ensure_bridge_inner(&g).await;
                 let state = Self::inspect_bridge_state_inner(&g).await?;
                 g.current_url = state.url.clone();
+                if !state.active_model.trim().is_empty() {
+                    g.active_model = state.active_model.clone();
+                }
 
                 if state.needs_login {
                     g.status = BrowserStatus::NeedsLogin;
@@ -551,6 +642,11 @@ impl BrowserManager {
 
             if poll_res.response_count > prev_count {
                 saw_response = true;
+                if poll_res.thoughts != last_thoughts {
+                    last_thoughts = poll_res.thoughts.clone();
+                    last_change = Instant::now();
+                    on_thought(last_thoughts.clone());
+                }
                 if poll_res.text != last_text {
                     last_text = poll_res.text.clone();
                     last_change = Instant::now();
@@ -564,11 +660,17 @@ impl BrowserManager {
                         Duration::from_millis(1600)
                     };
                     if last_change.elapsed() >= stable_needed {
-                        return Ok(last_text);
+                        return Ok(GeminiTurnOutput {
+                            text: last_text,
+                            thoughts: last_thoughts,
+                        });
                     }
                 }
             } else if saw_response && !poll_res.is_streaming && !last_text.trim().is_empty() {
-                return Ok(last_text);
+                return Ok(GeminiTurnOutput {
+                    text: last_text,
+                    thoughts: last_thoughts,
+                });
             }
 
             tokio::select! {
@@ -581,6 +683,74 @@ impl BrowserManager {
                 }
             }
         }
+    }
+
+    pub async fn cached_models(&self) -> ModelListSnapshot {
+        let g = self.inner.lock().await;
+        ModelListSnapshot {
+            active_model: g.active_model.clone(),
+            options: g.cached_models.clone(),
+        }
+    }
+
+    pub async fn list_models(&self) -> Result<ModelListSnapshot> {
+        let mut g = self.inner.lock().await;
+        if g.cdp.is_none() {
+            return Ok(ModelListSnapshot {
+                active_model: g.active_model.clone(),
+                options: g.cached_models.clone(),
+            });
+        }
+        Self::ensure_bridge_inner(&g).await?;
+        let cdp = g.cdp.as_ref().unwrap();
+        let snap: ModelListSnapshot = cdp
+            .eval_js("window.__geminiHarnessBridge.listModels()")
+            .await?;
+        if !snap.active_model.trim().is_empty() {
+            g.active_model = snap.active_model.clone();
+        }
+        if !snap.options.is_empty() {
+            g.cached_models = snap.options.clone();
+        }
+        Ok(ModelListSnapshot {
+            active_model: g.active_model.clone(),
+            options: g.cached_models.clone(),
+        })
+    }
+
+    pub async fn select_model(
+        &self,
+        query: &str,
+        reasoning_level: Option<&str>,
+    ) -> Result<ModelSelectOutcome> {
+        let mut g = self.inner.lock().await;
+        if g.cdp.is_none() {
+            if !query.trim().is_empty() {
+                g.active_model = query.trim().to_string();
+            }
+            return Ok(ModelSelectOutcome {
+                matched: true,
+                active_model: g.active_model.clone(),
+                reasoning_level: reasoning_level.map(str::to_string),
+            });
+        }
+        Self::ensure_bridge_inner(&g).await?;
+        let cdp = g.cdp.as_ref().unwrap();
+        let q_json = serde_json::to_string(query)?;
+        let r_json = serde_json::to_string(reasoning_level.unwrap_or(""))?;
+        let out: ModelSelectOutcome = cdp
+            .eval_js(&format!(
+                "window.__geminiHarnessBridge.selectModel({q_json}, {r_json})"
+            ))
+            .await?;
+        if !out.active_model.trim().is_empty() {
+            g.active_model = out.active_model.clone();
+        }
+        let active_now = g.active_model.clone();
+        for opt in &mut g.cached_models {
+            opt.selected = opt.label.eq_ignore_ascii_case(&active_now);
+        }
+        Ok(out)
     }
 
     pub async fn stop_generation(&self) -> Result<()> {
@@ -620,6 +790,9 @@ impl BrowserManager {
         let state = Self::inspect_bridge_state_inner(g).await?;
         if !state.url.is_empty() {
             g.current_url = state.url;
+        }
+        if !state.active_model.trim().is_empty() {
+            g.active_model = state.active_model;
         }
         g.status = if state.needs_login {
             BrowserStatus::NeedsLogin

@@ -7,7 +7,9 @@ use gemini_harness::config::{HarnessConfig, SafetyMode};
 use gemini_harness::protocol::{ToolKind, parse_response};
 use gemini_harness::server::{AppState, build_router};
 use gemini_harness::store::Store;
-use gemini_harness::tools::{ToolExecutor, evaluate_safety, revert_snapshot};
+use gemini_harness::tools::{
+    ToolExecutor, evaluate_safety, evaluate_safety_with_policy, revert_snapshot,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -34,8 +36,14 @@ Let me check these first.
     let parsed = parse_response(raw);
     assert!(parsed.parse_errors.is_empty());
     assert_eq!(parsed.tool_calls.len(), 2);
-    assert!(matches!(parsed.tool_calls[0].kind, ToolKind::ListDir { .. }));
-    assert!(matches!(parsed.tool_calls[1].kind, ToolKind::ReadFile { .. }));
+    assert!(matches!(
+        parsed.tool_calls[0].kind,
+        ToolKind::ListDir { .. }
+    ));
+    assert!(matches!(
+        parsed.tool_calls[1].kind,
+        ToolKind::ReadFile { .. }
+    ));
     assert!(!parsed.prose.contains("antigravity-tool"));
     assert!(parsed.prose.contains("I will inspect the directory"));
     assert!(parsed.prose.contains("Let me check these first."));
@@ -179,15 +187,8 @@ async fn fs_tools_handle_crlf_uniqueness_snapshots_and_revert() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     let store = Store::open_in_memory().unwrap();
-    let session = store
-        .create_session("Test", &ws.to_string_lossy())
-        .unwrap();
-    let executor = ToolExecutor::new(
-        store.clone(),
-        ws.join("_logs"),
-        ws.join("_artifacts"),
-        30,
-    );
+    let session = store.create_session("Test", &ws.to_string_lossy()).unwrap();
+    let executor = ToolExecutor::new(store.clone(), ws.join("_logs"), ws.join("_artifacts"), 30);
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
     // 1. Write new CRLF file
@@ -251,10 +252,12 @@ async fn fs_tools_handle_crlf_uniqueness_snapshots_and_revert() {
 #[tokio::test]
 async fn server_enforces_host_origin_and_token_security() {
     let tmp = TempDir::new().unwrap();
-    let mut cfg = HarnessConfig::default();
-    cfg.port = 3141;
-    cfg.workspace_root = tmp.path().to_path_buf();
-    cfg.data_dir = tmp.path().join("data");
+    let cfg = HarnessConfig {
+        port: 3141,
+        workspace_root: tmp.path().to_path_buf(),
+        data_dir: tmp.path().join("data"),
+        ..Default::default()
+    };
     let store = Store::open_in_memory().unwrap();
     let session = store
         .create_session("SecTest", &tmp.path().to_string_lossy())
@@ -315,14 +318,131 @@ async fn server_enforces_host_origin_and_token_security() {
     let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 4. Valid Host + Origin + Bearer succeeds
-    let req = Request::builder()
-        .uri("/api/state")
-        .header(header::HOST, "127.0.0.1:3141")
-        .header(header::ORIGIN, "http://127.0.0.1:3141")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // 4. Valid Host + Origin + Bearer succeeds across core + v0.2 endpoints
+    for uri in [
+        "/api/state",
+        "/api/quota",
+        "/api/instructions",
+        "/api/workspaces",
+        "/api/models",
+    ] {
+        // Without auth -> 401
+        let unauth_req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:3141")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = tower::ServiceExt::oneshot(app.clone(), unauth_req)
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+
+        // Bad Host -> 403
+        let bad_host_req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "evil.attacker.com:3141")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let bad_host_resp = tower::ServiceExt::oneshot(app.clone(), bad_host_req)
+            .await
+            .unwrap();
+        assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+
+        // Bad Origin -> 403
+        let bad_origin_req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:3141")
+            .header(header::ORIGIN, "https://evil.com")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let bad_origin_resp = tower::ServiceExt::oneshot(app.clone(), bad_origin_req)
+            .await
+            .unwrap();
+        assert_eq!(bad_origin_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+
+        // Valid Host + Origin + Bearer -> 200
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:3141")
+            .header(header::ORIGIN, "http://127.0.0.1:3141")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+    }
+}
+
+#[test]
+fn self_repo_policy_blocks_mutations_unless_unlocked() {
+    let tmp = TempDir::new().unwrap();
+    let fake_repo = tmp.path().join("gemini-harness");
+    std::fs::create_dir_all(fake_repo.join("src")).unwrap();
+    std::fs::write(
+        fake_repo.join("Cargo.toml"),
+        "[package]\nname = \"gemini-harness\"\nversion = \"0.2.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(fake_repo.join("selectors.json"), "{}").unwrap();
+
+    let write_call = &parse_response(
+        r#"```antigravity-tool
+{"tool": "write_file", "path": "src/new_mod.rs", "content": "// test"}
+```"#,
+    )
+    .tool_calls[0];
+    let cmd_call = &parse_response(
+        r#"```antigravity-tool
+{"tool": "run_command", "command": "cargo check", "cwd": "."}
+```"#,
+    )
+    .tool_calls[0];
+    let read_call = &parse_response(
+        r#"```antigravity-tool
+{"tool": "read_file", "path": "Cargo.toml"}
+```"#,
+    )
+    .tool_calls[0];
+
+    // Protected (allow_self_edit = false): mutating tools require approval; read_file remains allowed
+    let d_write_locked = evaluate_safety_with_policy(
+        write_call,
+        &fake_repo,
+        SafetyMode::FullAutoDangerGuard,
+        false,
+    );
+    assert!(d_write_locked.requires_approval());
+    assert!(
+        d_write_locked
+            .reasons()
+            .iter()
+            .any(|r| r.contains("gemini-harness"))
+    );
+
+    let d_cmd_locked =
+        evaluate_safety_with_policy(cmd_call, &fake_repo, SafetyMode::FullAutoDangerGuard, false);
+    assert!(d_cmd_locked.requires_approval());
+
+    let d_read_locked = evaluate_safety_with_policy(
+        read_call,
+        &fake_repo,
+        SafetyMode::FullAutoDangerGuard,
+        false,
+    );
+    assert!(!d_read_locked.requires_approval());
+
+    // Unlocked (allow_self_edit = true): normal workspace mutations and cargo check succeed without approval
+    let d_write_unlocked = evaluate_safety_with_policy(
+        write_call,
+        &fake_repo,
+        SafetyMode::FullAutoDangerGuard,
+        true,
+    );
+    assert!(!d_write_unlocked.requires_approval());
+
+    let d_cmd_unlocked =
+        evaluate_safety_with_policy(cmd_call, &fake_repo, SafetyMode::FullAutoDangerGuard, true);
+    assert!(!d_cmd_unlocked.requires_approval());
 }

@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-pub use safety::{SafetyDecision, evaluate_safety};
+pub use safety::{SafetyDecision, evaluate_safety, evaluate_safety_with_policy};
 
 #[derive(Debug, Clone)]
 pub struct ToolExecutionOutcome {
@@ -289,7 +289,9 @@ impl ToolExecutor {
             .unwrap_or_default();
 
         if timed_out {
-            let msg = format!("\n[Command timed out after {timeout_secs}s and process tree was terminated]\n");
+            let msg = format!(
+                "\n[Command timed out after {timeout_secs}s and process tree was terminated]\n"
+            );
             on_chunk(msg.clone());
             combined_output.push_str(&msg);
         } else if cancelled {
@@ -443,13 +445,13 @@ impl ToolExecutor {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
 
-        if let Some(parent) = resolved.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolExecutionOutcome::failed(
-                    "Failed to create parent directory",
-                    e.to_string(),
-                );
-            }
+        if let Some(parent) = resolved.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return ToolExecutionOutcome::failed(
+                "Failed to create parent directory",
+                e.to_string(),
+            );
         }
 
         if let Err(e) = std::fs::write(&resolved, content.as_bytes()) {
@@ -477,7 +479,10 @@ impl ToolExecutor {
         ToolExecutionOutcome {
             status: "succeeded".to_string(),
             summary: format!("{action} {path} (+{added}/-{removed})"),
-            output: format!("{action} {display_path} ({} bytes, +{added}/-{removed})\n{diff}", content.len()),
+            output: format!(
+                "{action} {display_path} ({} bytes, +{added}/-{removed})\n{diff}",
+                content.len()
+            ),
             exit_code: None,
             log_path: None,
             diff: Some(diff),
@@ -526,7 +531,10 @@ impl ToolExecutor {
             Err(_) => {
                 return ToolExecutionOutcome::failed(
                     "Non-UTF-8 file",
-                    format!("{} is not valid UTF-8 and cannot be edited with edit_file", path),
+                    format!(
+                        "{} is not valid UTF-8 and cannot be edited with edit_file",
+                        path
+                    ),
                 );
             }
         };
@@ -711,10 +719,10 @@ impl ToolExecutor {
 
         if let Some(g) = glob.filter(|s| !s.trim().is_empty()) {
             let mut ov = OverrideBuilder::new(&resolved);
-            if ov.add(g).is_ok() {
-                if let Ok(built) = ov.build() {
-                    builder.overrides(built);
-                }
+            if ov.add(g).is_ok()
+                && let Ok(built) = ov.build()
+            {
+                builder.overrides(built);
             }
         }
 
@@ -729,10 +737,10 @@ impl ToolExecutor {
             if p.components().any(|c| c.as_os_str() == ".git") {
                 continue;
             }
-            if let Ok(meta) = dent.metadata() {
-                if meta.len() > 2 * 1024 * 1024 {
-                    continue;
-                }
+            if let Ok(meta) = dent.metadata()
+                && meta.len() > 2 * 1024 * 1024
+            {
+                continue;
             }
             let Ok(bytes) = std::fs::read(p) else {
                 continue;
@@ -873,7 +881,9 @@ impl ToolExecutor {
             size,
         ) {
             Ok(a) => a,
-            Err(e) => return ToolExecutionOutcome::failed("Failed to record artifact", e.to_string()),
+            Err(e) => {
+                return ToolExecutionOutcome::failed("Failed to record artifact", e.to_string());
+            }
         };
 
         ToolExecutionOutcome {
@@ -922,17 +932,13 @@ pub fn revert_snapshot(store: &Store, snapshot_id: &str) -> Result<String> {
 /// non-existent target files and symlinks by canonicalizing the deepest existing
 /// ancestor directory. Returns `(resolved_path, is_inside_workspace)`.
 pub fn resolve_workspace_path(workspace_root: &Path, input: &str) -> Result<(PathBuf, bool)> {
-    let raw_ws = std::fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| lexical_normalize(workspace_root));
+    let raw_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| lexical_normalize(workspace_root));
     let canon_ws = strip_verbatim_prefix(raw_ws);
 
     let candidate = {
         let p = PathBuf::from(input);
-        if p.is_absolute() {
-            p
-        } else {
-            canon_ws.join(p)
-        }
+        if p.is_absolute() { p } else { canon_ws.join(p) }
     };
     let normalized = lexical_normalize(&candidate);
 
@@ -980,8 +986,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
     #[cfg(windows)]
     {
-        let p = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let mut b = base.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let p = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let mut b = base
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
         while b.ends_with('/') && b.len() > 3 {
             b.pop();
         }

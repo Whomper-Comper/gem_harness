@@ -1,4 +1,8 @@
-use crate::config::normalize_display_path;
+use crate::config::{SafetyMode, default_data_dir, normalize_display_path};
+use crate::instructions::load_instructions;
+use crate::workspace::{
+    build_workspace_tree, detect_project_stack, git_summary, is_inside_harness_repo,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -13,8 +17,42 @@ pub struct ToolResultEnvelope {
     pub log_path: Option<String>,
 }
 
+/// Inputs for the structured Turn-1 bootstrap prompt.
+pub struct PromptContext<'a> {
+    pub workspace_root: &'a Path,
+    pub data_dir: &'a Path,
+    pub safety_mode: SafetyMode,
+    pub reasoning_level: &'a str,
+    pub model_name: Option<&'a str>,
+    pub allow_self_edit: bool,
+    pub max_instruction_chars: usize,
+}
+
 pub fn build_bootstrap_prompt(workspace_root: &Path, user_prompt: &str) -> String {
-    let ws = normalize_display_path(workspace_root);
+    let data_dir = default_data_dir();
+    let ctx = PromptContext {
+        workspace_root,
+        data_dir: &data_dir,
+        safety_mode: SafetyMode::FullAutoDangerGuard,
+        reasoning_level: "balanced",
+        model_name: None,
+        allow_self_edit: false,
+        max_instruction_chars: 24_000,
+    };
+    build_bootstrap_prompt_rich(&ctx, user_prompt)
+}
+
+/// Normalizes UI/API reasoning labels to `fast` | `balanced` | `deep`.
+pub fn normalize_reasoning_level(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "fast" | "low" | "quick" => "fast",
+        "deep" | "high" | "deep_think" | "deep think" | "think" | "thinking" => "deep",
+        _ => "balanced",
+    }
+}
+
+pub fn build_bootstrap_prompt_rich(ctx: &PromptContext<'_>, user_prompt: &str) -> String {
+    let ws = normalize_display_path(ctx.workspace_root);
     let os_desc = if cfg!(windows) {
         "Windows (PowerShell)"
     } else if cfg!(target_os = "macos") {
@@ -23,12 +61,80 @@ pub fn build_bootstrap_prompt(workspace_root: &Path, user_prompt: &str) -> Strin
         "Linux (sh)"
     };
 
-    format!(
-        r#"You are operating inside the Antigravity Gemini Harness on the user's local machine.
-Workspace root: {ws}
-OS: {os_desc}
+    let mode_desc = match ctx.safety_mode {
+        SafetyMode::FullAutoDangerGuard => "Full Auto + Danger Guard",
+        SafetyMode::SafeAuto => "Safe Auto (shell confirmation enabled)",
+    };
 
-To execute local tools, emit one or more fenced blocks using ```antigravity-tool containing valid JSON:
+    let git_line = match git_summary(ctx.workspace_root) {
+        Some(g) => format!("branch={} (dirty_files={})", g.branch, g.dirty_files),
+        None => "not a git repository".to_string(),
+    };
+
+    let stack = detect_project_stack(ctx.workspace_root);
+    let stack_line = if stack.is_empty() {
+        "unknown".to_string()
+    } else {
+        stack.join(", ")
+    };
+
+    let self_repo_note = if is_inside_harness_repo(ctx.workspace_root) {
+        if ctx.allow_self_edit {
+            "Active workspace IS the gemini-harness repository (self-editing explicitly unlocked)."
+        } else {
+            "WARNING: Active workspace is the gemini-harness repository (PROTECTED). Do NOT create or edit files here unless the user explicitly approves."
+        }
+    } else {
+        "Isolated user project workspace (safe to edit within workspace root)."
+    };
+
+    let tree = build_workspace_tree(ctx.workspace_root, 2, 60);
+
+    let level = normalize_reasoning_level(ctx.reasoning_level);
+    let reasoning_directive = match level {
+        "fast" => {
+            "Reasoning mode: FAST. Be concise, minimize exploration turns, and execute direct edits quickly."
+        }
+        "deep" => {
+            "Reasoning mode: DEEP THINK. Carefully analyze architecture, edge cases, and failure modes before editing; verify every change thoroughly with tests."
+        }
+        _ => {
+            "Reasoning mode: BALANCED. Inspect relevant files first, make clean minimal patches, and verify with build/test checks."
+        }
+    };
+
+    let model_line = ctx
+        .model_name
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("Gemini Web");
+
+    let bundle = load_instructions(ctx.workspace_root, ctx.data_dir, ctx.max_instruction_chars);
+    let instructions_block = if bundle.merged_markdown.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n<antigravity_instructions>\n{}\n</antigravity_instructions>\n",
+            bundle.merged_markdown
+        )
+    };
+
+    format!(
+        r#"<harness_environment>
+You are operating inside the Antigravity Gemini Harness on the user's local machine.
+- Workspace Root: {ws}
+- OS / Shell: {os_desc}
+- Git: {git_line}
+- Detected Stack: {stack_line}
+- Safety Mode: {mode_desc}
+- Model / Reasoning: {model_line} ({level})
+- Workspace Protection: {self_repo_note}
+
+Top-level workspace tree (gitignore-filtered):
+{tree}
+</harness_environment>
+
+<tool_protocol>
+To execute local tools, emit one or more fenced blocks using ```antigravity-tool containing valid JSON (one JSON object per block):
 ```antigravity-tool
 {{"tool": "run_command", "command": "cargo test", "cwd": ".", "dangerous": false}}
 ```
@@ -48,8 +154,15 @@ Important rules:
 2. Prefer targeted edit_file calls over full write_file rewrites whenever modifying existing files.
 3. Safety rule: You MUST set "dangerous": true and provide "danger_reason" whenever a command or edit deletes data, resets git history, modifies files outside the workspace, installs global packages, or performs irreversible side effects.
 4. Do NOT open Gemini Canvas, do NOT run cloud Python/code-execution sandboxes, and do NOT simulate or hallucinate tool output. Wait for the harness's automatic [TOOL_RESULTS] reply.
-5. When the task is complete or you need user input, reply normally with NO ```antigravity-tool blocks.
+5. Batch independent read-only calls (read_file, list_dir, search_files) into the same reply to save turns.
+6. Verification discipline: after editing code, run the relevant build/test command and read its real output before claiming success.
+7. When the task is complete or you need user input, reply normally with NO ```antigravity-tool blocks.
+</tool_protocol>
 
+<reasoning_directive>
+{reasoning_directive}
+</reasoning_directive>
+{instructions_block}
 ---
 User Request:
 {user_prompt}"#
@@ -77,7 +190,9 @@ pub fn format_tool_results(
             out.push_str(err);
             out.push('\n');
         }
-        out.push_str("Please fix the JSON syntax and re-emit any failed tool call in ```antigravity-tool.\n");
+        out.push_str(
+            "Please fix the JSON syntax and re-emit any failed tool call in ```antigravity-tool.\n",
+        );
     }
 
     if !attached_files.is_empty() {

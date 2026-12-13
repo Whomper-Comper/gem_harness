@@ -12,6 +12,17 @@ const state = {
   agent: null,
   ws: null,
   activeTab: "diffs",
+  workspaces: [],
+  workspaceMeta: null,
+  models: { activeModel: "Gemini Web", reasoningLevel: "medium", options: [] },
+  quota: null,
+  instructions: null,
+  rulesEditor: {
+    activeScope: "global",
+    globalRaw: "",
+    workspaceRaw: "",
+    starterTemplate: "",
+  },
 };
 
 const els = {
@@ -19,9 +30,13 @@ const els = {
   toggleSidebarBtn: document.getElementById("toggle-sidebar-btn"),
   workspaceBtn: document.getElementById("workspace-btn"),
   workspaceName: document.getElementById("workspace-name"),
+  workspaceGitBadge: document.getElementById("workspace-git-badge"),
+  protectedRepoBadge: document.getElementById("protected-repo-badge"),
   activeConvTitle: document.getElementById("active-conv-title"),
   chatUrlBadge: document.getElementById("chat-url-badge"),
   turnCounter: document.getElementById("turn-counter"),
+  topbarRulesBtn: document.getElementById("topbar-rules-btn"),
+  topbarRulesLabel: document.getElementById("topbar-rules-label"),
   agentGroupLabel: document.getElementById("agent-group-label"),
   convCount: document.getElementById("conv-count"),
   safetyModeSelect: document.getElementById("safety-mode-select"),
@@ -29,12 +44,26 @@ const els = {
   browserPillBtn: document.getElementById("browser-pill-btn"),
   browserDot: document.getElementById("browser-dot"),
   browserStatusText: document.getElementById("browser-status-text"),
-  composerBrowserToggle: document.getElementById("composer-browser-toggle"),
-  composerModeSub: document.getElementById("composer-mode-sub"),
+  modelPickerBtn: document.getElementById("model-picker-btn"),
+  modelPickerLabel: document.getElementById("model-picker-label"),
+  modelPopover: document.getElementById("model-popover"),
+  refreshModelsBtn: document.getElementById("refresh-models-btn"),
+  modelOptionsList: document.getElementById("model-options-list"),
+  reasoningSelect: document.getElementById("reasoning-select"),
+  quotaPillBtn: document.getElementById("quota-pill-btn"),
+  quotaPillDot: document.getElementById("quota-pill-dot"),
+  quotaPillLabel: document.getElementById("quota-pill-label"),
+  quotaPopover: document.getElementById("quota-popover"),
+  quotaPlanSelect: document.getElementById("quota-plan-select"),
+  quotaTiersList: document.getElementById("quota-tiers-list"),
+  quotaSessionStats: document.getElementById("quota-session-stats"),
+  quotaResetBtn: document.getElementById("quota-reset-btn"),
   navBrowserBtn: document.getElementById("nav-browser-btn"),
   navBrowserLabel: document.getElementById("nav-browser-label"),
   navTerminalBtn: document.getElementById("nav-terminal-btn"),
   navProtocolBtn: document.getElementById("nav-protocol-btn"),
+  navRulesBtn: document.getElementById("nav-rules-btn"),
+  navRulesLabel: document.getElementById("nav-rules-label"),
   settingsBtn: document.getElementById("settings-btn"),
   refreshBrowserBtn: document.getElementById("refresh-browser-btn"),
   stopAgentBtn: document.getElementById("stop-agent-btn"),
@@ -48,6 +77,9 @@ const els = {
   alertShowBrowserBtn: document.getElementById("alert-show-browser-btn"),
   alertCheckBtn: document.getElementById("alert-check-btn"),
   chatStream: document.getElementById("chat-stream"),
+  liveThoughtCard: document.getElementById("live-thought-card"),
+  liveThoughtLabel: document.getElementById("live-thought-label"),
+  liveThoughtBody: document.getElementById("live-thought-body"),
   streamingBar: document.getElementById("streaming-bar"),
   streamingLabel: document.getElementById("streaming-label"),
   streamingPreview: document.getElementById("streaming-preview"),
@@ -71,8 +103,27 @@ const els = {
   workspaceDialog: document.getElementById("workspace-dialog"),
   workspaceForm: document.getElementById("workspace-form"),
   workspaceInput: document.getElementById("workspace-input"),
+  recentWorkspacesList: document.getElementById("recent-workspaces-list"),
+  selfRepoGuardRow: document.getElementById("self-repo-guard-row"),
+  allowSelfEditToggle: document.getElementById("allow-self-edit-toggle"),
+  newProjName: document.getElementById("new-proj-name"),
+  newProjParent: document.getElementById("new-proj-parent"),
+  newProjGit: document.getElementById("new-proj-git"),
+  newProjAgents: document.getElementById("new-proj-agents"),
+  createProjBtn: document.getElementById("create-proj-btn"),
   workspaceError: document.getElementById("workspace-error"),
   workspaceCancelBtn: document.getElementById("workspace-cancel-btn"),
+  rulesDialog: document.getElementById("rules-dialog"),
+  rulesSummaryDesc: document.getElementById("rules-summary-desc"),
+  rulesLayersList: document.getElementById("rules-layers-list"),
+  rulesTabGlobal: document.getElementById("rules-tab-global"),
+  rulesTabWorkspace: document.getElementById("rules-tab-workspace"),
+  rulesTargetPath: document.getElementById("rules-target-path"),
+  rulesEditorTextarea: document.getElementById("rules-editor-textarea"),
+  rulesStatusMsg: document.getElementById("rules-status-msg"),
+  rulesTemplateBtn: document.getElementById("rules-template-btn"),
+  rulesCloseBtn: document.getElementById("rules-close-btn"),
+  rulesSaveBtn: document.getElementById("rules-save-btn"),
   authDialog: document.getElementById("auth-dialog"),
   authForm: document.getElementById("auth-form"),
   authTokenInput: document.getElementById("auth-token-input"),
@@ -134,9 +185,25 @@ const MARKDOWN_SANITIZER_CONFIG = {
   elements: [
     "p", "br", "div", "span", "pre", "code", "strong", "em",
     "ul", "ol", "li", "h1", "h2", "h3", "h4", "blockquote", "a", "hr",
+    "table", "thead", "tbody", "tr", "th", "td",
   ],
-  attributes: ["href", "target", "rel", "class", "data-lang"],
+  attributes: ["href", "target", "rel", "class", "data-lang", "tabindex", "role", "aria-label"],
 };
+
+function isTableSeparatorLine(line) {
+  const clean = line.replace(/^\|/, "").replace(/\|$/, "").trim();
+  if (!clean) return false;
+  const cells = clean.split("|").map((c) => c.trim());
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function splitTableCells(line) {
+  return line
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
 
 function renderMarkdownToHtml(md) {
   const normalized = String(md || "").replace(/\r\n/g, "\n");
@@ -156,8 +223,8 @@ function renderMarkdownToHtml(md) {
   const htmlParts = [];
   let inList = false;
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (/^\u0000CODEBLOCK_\d+\u0000$/.test(line)) {
       if (inList) {
         htmlParts.push("</ul>");
@@ -173,6 +240,44 @@ function renderMarkdownToHtml(md) {
       }
       continue;
     }
+
+    // Markdown pipe table: header row + separator row + body rows
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      isTableSeparatorLine(lines[i + 1].trim())
+    ) {
+      if (inList) {
+        htmlParts.push("</ul>");
+        inList = false;
+      }
+      const headers = splitTableCells(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length) {
+        const rowLine = lines[i].trim();
+        if (!rowLine || !rowLine.includes("|") || /^\u0000CODEBLOCK_\d+\u0000$/.test(rowLine)) {
+          i -= 1;
+          break;
+        }
+        bodyRows.push(splitTableCells(rowLine));
+        i += 1;
+      }
+      const ths = headers.map((h) => `<th>${formatInline(h)}</th>`).join("");
+      const trs = bodyRows
+        .map((r) => {
+          const tds = headers
+            .map((_, colIdx) => `<td>${formatInline(r[colIdx] || "")}</td>`)
+            .join("");
+          return `<tr>${tds}</tr>`;
+        })
+        .join("");
+      htmlParts.push(
+        `<div tabindex="0" role="region" aria-label="Markdown table" class="md-table-wrap scroller"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`
+      );
+      continue;
+    }
+
     if (line.startsWith("- ") || line.startsWith("* ")) {
       if (!inList) {
         htmlParts.push("<ul>");
@@ -303,10 +408,48 @@ function renderTopAndComposerChrome() {
   const active = state.sessions.find((s) => s.id === state.activeSessionId);
   if (active) {
     els.workspaceName.textContent = basename(active.workspace_root);
-    els.workspaceBtn.title = `${active.workspace_root} — click to change`;
+    els.workspaceBtn.title = `${active.workspace_root} — click to switch or create project`;
     els.activeConvTitle.textContent = active.title;
     els.chatUrlBadge.textContent = active.gemini_chat_url || "New Gemini chat (not submitted yet)";
   }
+
+  // Top-bar git branch badge & self-repo protection badge
+  if (state.workspaceMeta && state.workspaceMeta.git && state.workspaceMeta.git.branch) {
+    const g = state.workspaceMeta.git;
+    els.workspaceGitBadge.textContent = `(${g.branch}${g.dirty_files > 0 ? "*" : ""})`;
+    els.workspaceGitBadge.classList.remove("hidden");
+  } else {
+    els.workspaceGitBadge.classList.add("hidden");
+  }
+
+  const isProtectedSelfRepo = Boolean(
+    state.workspaceMeta && state.workspaceMeta.is_self_repo && !state.workspaceMeta.allow_self_edit
+  );
+  els.protectedRepoBadge.classList.toggle("hidden", !isProtectedSelfRepo);
+
+  // Rules count badge in topbar & sidebar
+  const enabledLayersCount = state.instructions && Array.isArray(state.instructions.layers)
+    ? state.instructions.layers.filter((l) => l.enabled && l.exists).length
+    : 0;
+  const rulesText = `Rules (${enabledLayersCount})`;
+  els.topbarRulesLabel.textContent = rulesText;
+  els.navRulesLabel.textContent = rulesText;
+
+  // Model & reasoning controls
+  const modelLabel =
+    (state.models && state.models.activeModel) ||
+    (state.browser && state.browser.active_model) ||
+    (active && active.model_name) ||
+    "Gemini Web";
+  els.modelPickerLabel.textContent = modelLabel;
+
+  const rLevel = normalizeReasoningValue(
+    (state.models && state.models.reasoningLevel) || (active && active.reasoning_level) || "medium"
+  );
+  els.reasoningSelect.value = rLevel;
+
+  renderModelPopover();
+  renderQuotaChrome();
 
   if (state.agent) {
     els.safetyModeSelect.value = state.agent.safety_mode;
@@ -340,7 +483,6 @@ function renderTopAndComposerChrome() {
     const isVisible = !state.browser.headless;
     els.showBrowserToggle.checked = isVisible;
     const modeLabel = isVisible ? "Visible" : "Headless";
-    els.composerModeSub.textContent = modeLabel;
     els.navBrowserLabel.textContent = isVisible ? "Hide Browser" : "Show Browser";
 
     const statusObj = state.browser.status || { state: "stopped" };
@@ -540,9 +682,21 @@ function buildMessageEl(m) {
     return notice;
   }
 
-  // Assistant turn: flush directly on #070708 black canvas + subtle bottom action row
+  // Assistant turn: flush directly on #070708 black canvas + collapsible thoughts + bottom action row
   const turn = document.createElement("article");
   turn.className = "assistant-turn";
+
+  if (m.thoughts && String(m.thoughts).trim()) {
+    const thoughtDetails = document.createElement("details");
+    thoughtDetails.className = "thought-card";
+    const summary = document.createElement("summary");
+    summary.textContent = "Thought process";
+    const thoughtBody = document.createElement("div");
+    thoughtBody.className = "thought-body prose-body scroller";
+    setSafeMarkdown(thoughtBody, m.thoughts);
+    thoughtDetails.append(summary, thoughtBody);
+    turn.appendChild(thoughtDetails);
+  }
 
   const body = document.createElement("div");
   body.className = "prose-body";
@@ -946,6 +1100,7 @@ function handleServerEvent(ev) {
       } else if (ev.state === "idle" || ev.state === "paused" || ev.state === "error") {
         els.streamingBar.classList.add("hidden");
         els.streamingPreview.textContent = "";
+        hideLiveThoughtCard();
       }
       renderTopAndComposerChrome();
       break;
@@ -953,10 +1108,44 @@ function handleServerEvent(ev) {
       if (ev.message.session_id === state.activeSessionId) {
         state.rawMessages.push(ev.message);
         if (!ev.message.internal) {
+          hideLiveThoughtCard();
           state.messages.push(ev.message);
           renderTimeline();
         }
         renderInspector();
+      }
+      break;
+    case "thinking_delta":
+      if (ev.session_id === state.activeSessionId) {
+        if (!ev.thoughts || !ev.thoughts.trim()) {
+          hideLiveThoughtCard();
+        } else {
+          els.liveThoughtCard.classList.remove("hidden");
+          els.liveThoughtLabel.textContent = "Thinking…";
+          setSafeMarkdown(els.liveThoughtBody, ev.thoughts);
+          els.liveThoughtBody.scrollTop = els.liveThoughtBody.scrollHeight;
+        }
+      }
+      break;
+    case "model_state_changed":
+      state.models = {
+        activeModel: ev.active_model || (state.models && state.models.activeModel) || "Gemini Web",
+        reasoningLevel: ev.reasoning_level || "medium",
+        options: Array.isArray(ev.options) && ev.options.length > 0
+          ? ev.options
+          : (state.models && state.models.options) || [],
+      };
+      renderTopAndComposerChrome();
+      break;
+    case "quota_updated":
+      state.quota = ev.quota;
+      renderQuotaChrome();
+      break;
+    case "instructions_updated":
+      state.instructions = ev.instructions;
+      renderTopAndComposerChrome();
+      if (els.rulesDialog.open) {
+        renderRulesLayersList();
       }
       break;
     case "streaming_delta":
@@ -1074,14 +1263,430 @@ async function loadFullState() {
   state.artifacts = data.artifacts || [];
   state.browser = data.browser;
   state.agent = data.agent;
+  state.workspaces = data.workspaces || [];
+  state.workspaceMeta = data.workspace_meta || null;
+  state.models = data.models || { activeModel: "Gemini Web", reasoningLevel: "medium", options: [] };
+  state.quota = data.quota || null;
+  state.instructions = data.instructions || null;
   state.pendingApprovals = new Map(
     ((data.agent && data.agent.pending_approvals) || []).map((p) => [p.call_id, p])
   );
 
+  hideLiveThoughtCard();
   renderTopAndComposerChrome();
   renderSidebar();
   renderTimeline();
   renderInspector();
+}
+
+function hideLiveThoughtCard() {
+  els.liveThoughtCard.classList.add("hidden");
+  els.liveThoughtBody.replaceChildren();
+}
+
+function normalizeReasoningValue(v) {
+  const s = String(v || "").trim().toLowerCase();
+  if (s === "fast" || s === "low") return "fast";
+  if (s === "deep" || s === "high" || s === "thinking" || s === "deep_think") return "deep";
+  return "medium";
+}
+
+function formatCooldownRemaining(isoUntil) {
+  if (!isoUntil) return null;
+  const diffMs = new Date(isoUntil).getTime() - Date.now();
+  if (Number.isNaN(diffMs) || diffMs <= 0) return null;
+  const totalMins = Math.ceil(diffMs / 60000);
+  if (totalMins >= 60) {
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${totalMins}m`;
+}
+
+function closeComposerPopovers() {
+  els.modelPopover.classList.add("hidden");
+  els.quotaPopover.classList.add("hidden");
+  els.modelPickerBtn.setAttribute("aria-expanded", "false");
+  els.quotaPillBtn.setAttribute("aria-expanded", "false");
+}
+
+function togglePopover(popoverEl, btnEl) {
+  const willOpen = popoverEl.classList.contains("hidden");
+  closeComposerPopovers();
+  if (willOpen) {
+    popoverEl.classList.remove("hidden");
+    btnEl.setAttribute("aria-expanded", "true");
+  }
+}
+
+function renderModelPopover() {
+  els.modelOptionsList.replaceChildren();
+  const options = (state.models && state.models.options) || [];
+  const activeLabel = ((state.models && state.models.activeModel) || "Gemini Web").toLowerCase();
+
+  if (options.length === 0) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.style.fontSize = "11.5px";
+    hint.style.padding = "6px 4px";
+    hint.textContent = "Click Refresh Models once Gemini loads in Chrome.";
+    els.modelOptionsList.appendChild(hint);
+    return;
+  }
+
+  for (const opt of options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isSel = Boolean(opt.selected) || String(opt.label || "").toLowerCase() === activeLabel;
+    btn.className = `model-opt-btn ${isSel ? "selected" : ""}`;
+
+    const title = document.createElement("strong");
+    title.textContent = opt.label;
+    btn.appendChild(title);
+
+    if (opt.description) {
+      const sub = document.createElement("span");
+      sub.className = "model-opt-sub";
+      sub.textContent = opt.description;
+      btn.appendChild(sub);
+    }
+
+    btn.addEventListener("click", async () => {
+      closeComposerPopovers();
+      await selectGeminiModel(opt.label, els.reasoningSelect.value);
+    });
+    els.modelOptionsList.appendChild(btn);
+  }
+}
+
+async function refreshGeminiModels() {
+  els.refreshModelsBtn.disabled = true;
+  els.refreshModelsBtn.textContent = "Refreshing…";
+  try {
+    const data = await api("/api/models?refresh=1");
+    state.models = data;
+    renderTopAndComposerChrome();
+  } catch (err) {
+    appendTerminal(`\n[Models] ${err.message}\n`);
+  } finally {
+    els.refreshModelsBtn.disabled = false;
+    els.refreshModelsBtn.textContent = "Refresh Models";
+  }
+}
+
+async function selectGeminiModel(modelQuery, reasoningLevel) {
+  try {
+    const data = await api("/api/models/select", {
+      method: "POST",
+      body: JSON.stringify({
+        model: modelQuery ?? "",
+        reasoning_level: reasoningLevel || null,
+      }),
+    });
+    state.models = {
+      activeModel: data.activeModel || (state.models && state.models.activeModel) || "Gemini Web",
+      reasoningLevel: data.reasoningLevel || reasoningLevel || "medium",
+      options: Array.isArray(data.options) && data.options.length > 0
+        ? data.options
+        : (state.models && state.models.options) || [],
+    };
+    renderTopAndComposerChrome();
+  } catch (err) {
+    alert(`Model switch failed: ${err.message}`);
+  }
+}
+
+function renderQuotaChrome() {
+  const q = state.quota;
+  els.quotaPillBtn.classList.remove("quota-warn", "quota-crit");
+  if (!q || !Array.isArray(q.tiers)) {
+    els.quotaPillDot.className = "status-dot dot-muted";
+    els.quotaPillLabel.textContent = "Quota —";
+    return;
+  }
+
+  if (["free", "ai_pro", "ai_ultra"].includes(q.plan)) {
+    els.quotaPlanSelect.value = q.plan;
+  }
+
+  const activeTierObj =
+    q.tiers.find((t) => t.tier === q.active_tier) || q.tiers[0];
+  const warnPct = q.warn_threshold_pct || 80;
+
+  if (activeTierObj) {
+    const cdRem = formatCooldownRemaining(activeTierObj.cooldown_until);
+    const maxPct = Math.max(activeTierObj.pct_3h || 0, activeTierObj.pct_24h || 0);
+    if (cdRem) {
+      els.quotaPillDot.className = "status-dot dot-error";
+      els.quotaPillBtn.classList.add("quota-crit");
+      els.quotaPillLabel.textContent = `Cooldown ${cdRem}`;
+    } else {
+      els.quotaPillLabel.textContent = `${activeTierObj.label} ${activeTierObj.used_3h}/${activeTierObj.limit_3h}`;
+      if (maxPct >= 95) {
+        els.quotaPillDot.className = "status-dot dot-error";
+        els.quotaPillBtn.classList.add("quota-crit");
+      } else if (maxPct >= warnPct) {
+        els.quotaPillDot.className = "status-dot dot-warn";
+        els.quotaPillBtn.classList.add("quota-warn");
+      } else if (maxPct >= 70) {
+        els.quotaPillDot.className = "status-dot dot-warn";
+      } else {
+        els.quotaPillDot.className = "status-dot dot-ready";
+      }
+    }
+  }
+
+  els.quotaTiersList.replaceChildren();
+  for (const t of q.tiers) {
+    const row = document.createElement("div");
+    row.className = "quota-tier-row";
+
+    const head = document.createElement("div");
+    head.className = "quota-tier-head";
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = t.label + (t.tier === q.active_tier ? " • active" : "");
+    head.appendChild(nameEl);
+
+    const cdRem = formatCooldownRemaining(t.cooldown_until);
+    if (cdRem) {
+      const cdSpan = document.createElement("span");
+      cdSpan.className = "quota-cooldown-tag mono";
+      cdSpan.textContent = `Cooldown ${cdRem}`;
+      head.appendChild(cdSpan);
+    }
+    row.appendChild(head);
+
+    const bars = document.createElement("div");
+    bars.className = "quota-bars-pair mono";
+    bars.append(
+      buildQuotaBarCol("3h", t.used_3h, t.limit_3h, t.pct_3h, warnPct),
+      buildQuotaBarCol("24h", t.used_24h, t.limit_24h, t.pct_24h, warnPct)
+    );
+    row.appendChild(bars);
+    els.quotaTiersList.appendChild(row);
+  }
+
+  const s = q.session || { user_turns: 0, tool_loop_turns: 0, est_input_tokens: 0, est_output_tokens: 0 };
+  const totalTok = (s.est_input_tokens || 0) + (s.est_output_tokens || 0);
+  els.quotaSessionStats.textContent =
+    `User turns: ${s.user_turns} • Tool loops: ${s.tool_loop_turns} • Est. tokens: ${totalTok.toLocaleString()}`;
+}
+
+function buildQuotaBarCol(windowLabel, used, limit, pct, warnPct) {
+  const col = document.createElement("div");
+  col.className = "quota-bar-col";
+
+  const txt = document.createElement("span");
+  txt.textContent = `${windowLabel}: ${used}/${limit}`;
+
+  const track = document.createElement("div");
+  track.className = "quota-bar-track";
+
+  const fill = document.createElement("div");
+  fill.className = "quota-bar-fill";
+  if (pct >= 95) fill.classList.add("crit");
+  else if (pct >= warnPct) fill.classList.add("warn");
+  fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+
+  track.appendChild(fill);
+  col.append(txt, track);
+  return col;
+}
+
+function openSettingsDialog() {
+  const active = state.sessions.find((s) => s.id === state.activeSessionId);
+  const activePath = active ? active.workspace_root : "";
+  els.workspaceInput.value = activePath;
+  els.workspaceError.textContent = "";
+
+  if (state.workspaceMeta) {
+    if (!els.newProjParent.value) {
+      els.newProjParent.value = state.workspaceMeta.projects_parent || "";
+    }
+    els.selfRepoGuardRow.classList.toggle("hidden", !state.workspaceMeta.is_self_repo);
+    els.allowSelfEditToggle.checked = Boolean(state.workspaceMeta.allow_self_edit);
+  } else {
+    els.selfRepoGuardRow.classList.add("hidden");
+  }
+
+  renderRecentWorkspacesList(activePath);
+  els.workspaceDialog.showModal();
+}
+
+function renderRecentWorkspacesList(activePath) {
+  els.recentWorkspacesList.replaceChildren();
+  const list = state.workspaces || [];
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.fontSize = "11.5px";
+    empty.textContent = "No recent workspaces recorded yet.";
+    els.recentWorkspacesList.appendChild(empty);
+    return;
+  }
+
+  for (const w of list) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = String(w.path).toLowerCase() === String(activePath).toLowerCase();
+    btn.className = `ws-list-item ${isAct ? "active" : ""}`;
+
+    const left = document.createElement("strong");
+    left.textContent = w.name || basename(w.path);
+
+    const right = document.createElement("span");
+    right.className = "mono muted truncate";
+    right.textContent = w.path;
+
+    btn.append(left, right);
+    btn.addEventListener("click", async () => {
+      if (!state.activeSessionId) return;
+      els.workspaceError.textContent = "";
+      try {
+        await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/workspace`, {
+          method: "POST",
+          body: JSON.stringify({ workspace_root: w.path }),
+        });
+        els.workspaceDialog.close("switched");
+        await loadFullState();
+      } catch (err) {
+        els.workspaceError.textContent = err.message;
+      }
+    });
+    els.recentWorkspacesList.appendChild(btn);
+  }
+}
+
+async function openRulesDialog() {
+  els.rulesStatusMsg.textContent = "";
+  try {
+    const data = await api("/api/instructions");
+    state.instructions = data.bundle;
+    state.rulesEditor.globalRaw = data.global_raw || "";
+    state.rulesEditor.workspaceRaw = data.workspace_raw || "";
+    state.rulesEditor.starterTemplate = data.starter_template || "";
+    renderTopAndComposerChrome();
+    renderRulesLayersList();
+    selectRulesScopeTab(state.rulesEditor.activeScope || "global");
+    if (!els.rulesDialog.open) {
+      els.rulesDialog.showModal();
+    }
+  } catch (err) {
+    alert(`Failed to load instructions: ${err.message}`);
+  }
+}
+
+function renderRulesLayersList() {
+  els.rulesLayersList.replaceChildren();
+  const bundle = state.instructions;
+  if (!bundle) return;
+
+  els.rulesSummaryDesc.textContent =
+    `${bundle.layers.length} active file(s) discovered • ${bundle.total_chars.toLocaleString()} chars merged${bundle.truncated ? " (truncated)" : ""}`;
+
+  if (bundle.layers.length === 0) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.style.fontSize = "11.5px";
+    hint.textContent = "No AGENTS.md or .antigravity/rules/*.md files exist yet. Create one below.";
+    els.rulesLayersList.appendChild(hint);
+    return;
+  }
+
+  for (const l of bundle.layers) {
+    const row = document.createElement("div");
+    row.className = "ws-list-item";
+    row.style.cursor = "default";
+
+    const left = document.createElement("span");
+    left.textContent = `[${l.scope === "global" ? "Global" : "Workspace"}] ${l.name}`;
+
+    const right = document.createElement("span");
+    right.className = "mono muted truncate";
+    right.textContent = `${l.chars} chars • ${l.path}`;
+
+    row.append(left, right);
+    els.rulesLayersList.appendChild(row);
+  }
+}
+
+function selectRulesScopeTab(scope) {
+  state.rulesEditor.activeScope = scope;
+  const isGlobal = scope === "global";
+  els.rulesTabGlobal.classList.toggle("active", isGlobal);
+  els.rulesTabWorkspace.classList.toggle("active", !isGlobal);
+
+  const bundle = state.instructions;
+  if (bundle) {
+    els.rulesTargetPath.textContent = isGlobal
+      ? bundle.primary_global_path
+      : bundle.primary_workspace_path;
+  }
+  els.rulesEditorTextarea.value = isGlobal
+    ? state.rulesEditor.globalRaw
+    : state.rulesEditor.workspaceRaw;
+}
+
+function addLocalSystemNotice(content) {
+  state.messages.push({
+    id: `local-${Date.now()}`,
+    session_id: state.activeSessionId,
+    role: "system",
+    content,
+    internal: false,
+    created_at: new Date().toISOString(),
+  });
+  renderTimeline();
+}
+
+async function tryHandleSlashCommand(rawPrompt) {
+  if (!rawPrompt.startsWith("/")) return false;
+  const parts = rawPrompt.trim().split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const arg = parts.slice(1).join(" ").trim();
+
+  switch (cmd) {
+    case "/model":
+      if (!arg) {
+        togglePopover(els.modelPopover, els.modelPickerBtn);
+        if (!state.models || !state.models.options || state.models.options.length === 0) {
+          await refreshGeminiModels();
+        }
+      } else {
+        await selectGeminiModel(arg, els.reasoningSelect.value);
+        addLocalSystemNotice(`Switched Gemini model target to "${state.models.activeModel}".`);
+      }
+      return true;
+    case "/think": {
+      const norm = normalizeReasoningValue(arg || "medium");
+      els.reasoningSelect.value = norm;
+      await selectGeminiModel("", norm);
+      addLocalSystemNotice(`Reasoning effort set to ${norm === "medium" ? "balanced" : norm}.`);
+      return true;
+    }
+    case "/quota":
+      try {
+        state.quota = await api("/api/quota");
+        renderQuotaChrome();
+      } catch {}
+      togglePopover(els.quotaPopover, els.quotaPillBtn);
+      return true;
+    case "/rules":
+      await openRulesDialog();
+      return true;
+    case "/workspace":
+      openSettingsDialog();
+      return true;
+    case "/browser":
+      flipBrowserVisibility();
+      return true;
+    case "/new":
+      els.newSessionBtn.click();
+      return true;
+    default:
+      return false;
+  }
 }
 
 function openAuthDialog() {
@@ -1090,13 +1695,6 @@ function openAuthDialog() {
     els.authTokenInput.value = "";
     els.authDialog.showModal();
   }
-}
-
-function openSettingsDialog() {
-  const active = state.sessions.find((s) => s.id === state.activeSessionId);
-  els.workspaceInput.value = active ? active.workspace_root : "";
-  els.workspaceError.textContent = "";
-  els.workspaceDialog.showModal();
 }
 
 // Event bindings
@@ -1160,7 +1758,6 @@ els.workspaceForm.addEventListener("submit", async (e) => {
 
 async function toggleBrowserVisibility(showVisible) {
   els.browserStatusText.textContent = "Switching…";
-  els.composerModeSub.textContent = "Switching…";
   try {
     const snap = await api("/api/browser/toggle-headless", {
       method: "POST",
@@ -1180,8 +1777,159 @@ function flipBrowserVisibility() {
 }
 
 els.browserPillBtn.addEventListener("click", flipBrowserVisibility);
-els.composerBrowserToggle.addEventListener("click", flipBrowserVisibility);
 els.navBrowserBtn.addEventListener("click", flipBrowserVisibility);
+
+// Bottom-bar Model, Reasoning, and Quota bindings
+els.modelPickerBtn.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  togglePopover(els.modelPopover, els.modelPickerBtn);
+  if (!els.modelPopover.classList.contains("hidden")) {
+    if (!state.models || !state.models.options || state.models.options.length === 0) {
+      await refreshGeminiModels();
+    }
+  }
+});
+
+els.refreshModelsBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  refreshGeminiModels();
+});
+
+els.reasoningSelect.addEventListener("change", async (e) => {
+  await selectGeminiModel("", e.target.value);
+});
+
+els.quotaPillBtn.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  togglePopover(els.quotaPopover, els.quotaPillBtn);
+  if (!els.quotaPopover.classList.contains("hidden")) {
+    try {
+      state.quota = await api("/api/quota");
+      renderQuotaChrome();
+    } catch {}
+  }
+});
+
+els.quotaPlanSelect.addEventListener("change", async (e) => {
+  try {
+    state.quota = await api("/api/quota/config", {
+      method: "POST",
+      body: JSON.stringify({ plan: e.target.value }),
+    });
+    renderQuotaChrome();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.quotaResetBtn.addEventListener("click", async () => {
+  try {
+    state.quota = await api("/api/quota/reset", { method: "POST" });
+    renderQuotaChrome();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.addEventListener("click", (e) => {
+  if (
+    !els.modelPopover.contains(e.target) &&
+    !els.modelPickerBtn.contains(e.target) &&
+    !els.quotaPopover.contains(e.target) &&
+    !els.quotaPillBtn.contains(e.target)
+  ) {
+    closeComposerPopovers();
+  }
+});
+
+// Workspace create & self-edit bindings
+els.createProjBtn.addEventListener("click", async () => {
+  const name = els.newProjName.value.trim();
+  if (!name) {
+    els.workspaceError.textContent = "Enter a new project name first.";
+    return;
+  }
+  els.workspaceError.textContent = "";
+  try {
+    await api("/api/workspaces/create", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        parent_dir: els.newProjParent.value.trim() || null,
+        git_init: els.newProjGit.checked,
+        create_agents_md: els.newProjAgents.checked,
+        switch_active_session: true,
+      }),
+    });
+    els.newProjName.value = "";
+    els.workspaceDialog.close("created");
+    await loadFullState();
+  } catch (err) {
+    els.workspaceError.textContent = err.message;
+  }
+});
+
+els.allowSelfEditToggle.addEventListener("change", async (e) => {
+  try {
+    const res = await api("/api/workspaces/self-edit", {
+      method: "POST",
+      body: JSON.stringify({ allow_self_edit: e.target.checked }),
+    });
+    state.workspaceMeta = res.workspace_meta;
+    renderTopAndComposerChrome();
+  } catch (err) {
+    els.workspaceError.textContent = err.message;
+  }
+});
+
+// Rules (AGENTS.md) dialog bindings
+els.topbarRulesBtn.addEventListener("click", openRulesDialog);
+els.navRulesBtn.addEventListener("click", openRulesDialog);
+els.rulesCloseBtn.addEventListener("click", () => els.rulesDialog.close());
+
+els.rulesTabGlobal.addEventListener("click", () => {
+  state.rulesEditor.workspaceRaw = els.rulesEditorTextarea.value;
+  selectRulesScopeTab("global");
+});
+
+els.rulesTabWorkspace.addEventListener("click", () => {
+  state.rulesEditor.globalRaw = els.rulesEditorTextarea.value;
+  selectRulesScopeTab("workspace");
+});
+
+els.rulesTemplateBtn.addEventListener("click", () => {
+  const tpl = state.rulesEditor.starterTemplate || "# Agent Instructions\n\n- Inspect files before editing.\n";
+  const cur = els.rulesEditorTextarea.value.trim();
+  els.rulesEditorTextarea.value = cur ? `${cur}\n\n${tpl}` : tpl;
+});
+
+els.rulesSaveBtn.addEventListener("click", async () => {
+  els.rulesStatusMsg.style.color = "var(--text-muted)";
+  els.rulesStatusMsg.textContent = "Saving…";
+  const scope = state.rulesEditor.activeScope || "global";
+  const content = els.rulesEditorTextarea.value;
+  try {
+    const res = await api("/api/instructions/save", {
+      method: "POST",
+      body: JSON.stringify({ scope, content }),
+    });
+    if (scope === "global") state.rulesEditor.globalRaw = content;
+    else state.rulesEditor.workspaceRaw = content;
+    state.instructions = res.bundle;
+    renderTopAndComposerChrome();
+    renderRulesLayersList();
+    els.rulesStatusMsg.style.color = "var(--green-stat)";
+    els.rulesStatusMsg.textContent = `Saved ${res.saved}`;
+  } catch (err) {
+    els.rulesStatusMsg.style.color = "var(--red-stat)";
+    els.rulesStatusMsg.textContent = err.message;
+  }
+});
+
+// Refresh active cooldown label every 30s if a cooldown is active
+setInterval(() => {
+  if (state.quota) renderQuotaChrome();
+}, 30000);
 
 els.showBrowserToggle.addEventListener("change", (e) => {
   toggleBrowserVisibility(e.target.checked);
@@ -1253,7 +2001,7 @@ els.newSessionBtn.addEventListener("click", async () => {
   }
 });
 
-for (const btn of document.querySelectorAll(".tab-btn")) {
+for (const btn of document.querySelectorAll(".inspector-tabs .tab-btn")) {
   btn.addEventListener("click", () => selectInspectorTab(btn.dataset.tab));
 }
 
@@ -1304,6 +2052,15 @@ els.composerForm.addEventListener("submit", async (e) => {
   const prompt = els.promptInput.value.trim();
   const attachmentIds = state.stagedUploads.map((a) => a.id);
   if (!prompt && attachmentIds.length === 0) return;
+
+  if (attachmentIds.length === 0 && prompt.startsWith("/")) {
+    const handled = await tryHandleSlashCommand(prompt);
+    if (handled) {
+      els.promptInput.value = "";
+      els.promptInput.style.height = "auto";
+      return;
+    }
+  }
 
   els.promptInput.value = "";
   els.promptInput.style.height = "auto";

@@ -1,6 +1,7 @@
 use crate::config::SafetyMode;
 use crate::protocol::{ToolCall, ToolKind};
 use crate::tools::resolve_workspace_path;
+use crate::workspace::is_inside_harness_repo;
 use regex::Regex;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -140,17 +141,31 @@ fn has_shell_metacharacters(cmd: &str) -> bool {
 }
 
 fn is_sensitive_workspace_file(path: &Path) -> Option<&'static str> {
-    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     if normalized.contains("/.git/hooks/") || normalized.ends_with("/.git/config") {
         return Some("Modifies git internal configuration or hooks");
     }
     None
 }
 
-pub fn evaluate_safety(
+/// Evaluates a tool call with self-repo protection enabled (`allow_self_edit = false`).
+pub fn evaluate_safety(call: &ToolCall, workspace_root: &Path, mode: SafetyMode) -> SafetyDecision {
+    evaluate_safety_with_policy(call, workspace_root, mode, false)
+}
+
+const SELF_REPO_REASON: &str = "Targets the gemini-harness source repository (self-repo protection; unlock with --allow-self-edit)";
+
+/// Full safety evaluation. When `allow_self_edit` is false, any mutating tool
+/// (`write_file`, `edit_file`, `run_command`) that targets the gemini-harness repo
+/// requires Danger Guard approval.
+pub fn evaluate_safety_with_policy(
     call: &ToolCall,
     workspace_root: &Path,
     mode: SafetyMode,
+    allow_self_edit: bool,
 ) -> SafetyDecision {
     let mut reasons: Vec<String> = Vec::new();
 
@@ -170,6 +185,9 @@ pub fn evaluate_safety(
                         "Command working directory is outside workspace: {}",
                         resolved_cwd.display()
                     ));
+                }
+                if !allow_self_edit && is_inside_harness_repo(&resolved_cwd) {
+                    reasons.push(SELF_REPO_REASON.to_string());
                 }
             }
             for rule in danger_command_rules() {
@@ -201,6 +219,9 @@ pub fn evaluate_safety(
                     if let Some(note) = is_sensitive_workspace_file(&resolved) {
                         reasons.push(format!("Local safety rule: {note}"));
                     }
+                    if !allow_self_edit && is_inside_harness_repo(&resolved) {
+                        reasons.push(SELF_REPO_REASON.to_string());
+                    }
                 }
                 Err(e) => {
                     reasons.push(format!("Could not verify workspace boundary for path: {e}"));
@@ -212,13 +233,13 @@ pub fn evaluate_safety(
         | ToolKind::SearchFiles { path, .. }
         | ToolKind::AttachFile { path }
         | ToolKind::SendFile { path, .. } => {
-            if let Ok((resolved, inside)) = resolve_workspace_path(workspace_root, path) {
-                if !inside {
-                    reasons.push(format!(
-                        "Target path is outside workspace root: {}",
-                        resolved.display()
-                    ));
-                }
+            if let Ok((resolved, inside)) = resolve_workspace_path(workspace_root, path)
+                && !inside
+            {
+                reasons.push(format!(
+                    "Target path is outside workspace root: {}",
+                    resolved.display()
+                ));
             }
         }
     }

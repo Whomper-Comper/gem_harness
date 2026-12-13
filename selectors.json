@@ -55,6 +55,32 @@
     "message-content",
     ".markdown"
   ],
+  "thought_container": [
+    "model-thoughts",
+    ".model-thoughts",
+    ".thought-container",
+    "[data-test-id='model-thoughts']",
+    "thoughts-container"
+  ],
+  "thought_toggle_button": [
+    "model-thoughts button[aria-expanded]",
+    "[data-test-id='thoughts-header-button']",
+    "button[aria-label*='Show thinking' i]",
+    "button[aria-label*='thinking' i]",
+    ".thoughts-header button"
+  ],
+  "thought_content": [
+    "model-thoughts .markdown",
+    "model-thoughts .thoughts-content",
+    "[data-test-id='model-thoughts'] .markdown",
+    ".thought-container .markdown",
+    "model-thoughts"
+  ],
+  "thought_header": [
+    "model-thoughts .thoughts-header-text",
+    "[data-test-id='thoughts-header-button']",
+    ".thought-container button"
+  ],
   "exclude_containers": [
     "model-thoughts",
     ".model-thoughts",
@@ -72,6 +98,43 @@
     "button[aria-label*='Copy' i]",
     "button[aria-label*='Good response' i]",
     "[data-test-id='response-actions']"
+  ],
+  "model_picker_trigger": [
+    "button[data-test-id='bard-mode-menu-button']",
+    "bard-mode-switcher button",
+    "button[aria-label*='Switch model' i]",
+    "button[aria-label*='model' i]",
+    ".logo-pill-btn"
+  ],
+  "model_picker_menu": [
+    "div.mat-mdc-menu-panel[role='menu']",
+    "[role='listbox']",
+    "bard-mode-switcher-menu"
+  ],
+  "model_picker_option": [
+    "button[data-test-id^='bard-mode-option']",
+    ".mat-mdc-menu-panel button[role='menuitemradio']",
+    ".mat-mdc-menu-panel button[role='menuitem']",
+    "[role='option']"
+  ],
+  "model_picker_active_label": [
+    "button[data-test-id='bard-mode-menu-button'] .logo-pill-label-container",
+    "bard-mode-switcher .mdc-button__label",
+    "button[data-test-id='bard-mode-menu-button'] span",
+    ".logo-pill-btn span"
+  ],
+  "reasoning_toggle": [
+    "button[aria-label*='Deep Think' i]",
+    "button[aria-label*='Thinking' i]",
+    "button[aria-label*='Reasoning' i]",
+    "button[data-test-id*='thinking' i]"
+  ],
+  "rate_limit_banner": [
+    ".mat-mdc-snack-bar-label",
+    "[role='alert']",
+    ".rate-limit-banner",
+    "freemium-upsell-banner",
+    ".error-message-container"
   ],
   "login_indicators": [
     "a[href*='accounts.google.com']",

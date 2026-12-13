@@ -176,8 +176,8 @@ pub fn parse_response(raw: &str) -> ParsedResponse {
     }
 
     let raw_prose = prose_lines.join("\n");
-    let marked_dangerous_in_prose = raw_prose.contains("[DANGEROUS]")
-        || normalized.contains("[DANGEROUS]");
+    let marked_dangerous_in_prose =
+        raw_prose.contains("[DANGEROUS]") || normalized.contains("[DANGEROUS]");
 
     if marked_dangerous_in_prose {
         for call in &mut tool_calls {
@@ -278,7 +278,8 @@ fn parse_tool_block(
     for item in items {
         let Some(obj) = item.as_object() else {
             if explicit {
-                out_errors.push("Tool block JSON must be an object or array of objects".to_string());
+                out_errors
+                    .push("Tool block JSON must be an object or array of objects".to_string());
             }
             continue;
         };
@@ -371,10 +372,11 @@ fn repair_unescaped_backslashes(input: &str) -> String {
         if c == '\\' {
             if i + 1 < chars.len() {
                 let next = chars[i + 1];
-                let is_valid_escape = matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')
-                    || (next == 'u'
-                        && i + 5 < chars.len()
-                        && chars[i + 2..i + 6].iter().all(|h| h.is_ascii_hexdigit()));
+                let is_valid_escape =
+                    matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')
+                        || (next == 'u'
+                            && i + 5 < chars.len()
+                            && chars[i + 2..i + 6].iter().all(|h| h.is_ascii_hexdigit()));
                 if is_valid_escape {
                     out.push('\\');
                     out.push(next);

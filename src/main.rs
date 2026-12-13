@@ -7,6 +7,9 @@ use gemini_harness::config::{HarnessConfig, SafetyMode, normalize_display_path};
 use gemini_harness::server::{AppState, build_router};
 use gemini_harness::store::Store;
 use gemini_harness::tools::ToolExecutor;
+use gemini_harness::workspace::{
+    default_scratch_workspace, is_inside_harness_repo, workspace_display_name,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +63,10 @@ struct Cli {
     /// Start server without immediately spawning Chrome
     #[arg(long)]
     no_browser: bool,
+
+    /// Explicitly unlock mutating edits inside the gemini-harness repository itself
+    #[arg(long)]
+    allow_self_edit: bool,
 }
 
 #[tokio::main]
@@ -85,7 +92,8 @@ async fn main() -> Result<()> {
         None
     };
 
-    let config = HarnessConfig::load_with_overrides(
+    let explicit_workspace = cli.workspace.is_some();
+    let mut config = HarnessConfig::load_with_overrides(
         cli.workspace,
         cli.port,
         headless_override,
@@ -95,21 +103,61 @@ async fn main() -> Result<()> {
         cli.app,
         cli.gemini_url,
         cli.no_browser,
+        cli.allow_self_edit,
     )?;
     config.ensure_dirs()?;
 
     let store = Store::open(&config.db_path())?;
+
+    // Self-repo protection on startup: if launched from gemini-harness without --workspace or --allow-self-edit,
+    // automatically switch to the most recent non-harness workspace or the isolated scratch workspace.
+    if !explicit_workspace
+        && !config.allow_self_edit
+        && is_inside_harness_repo(&config.workspace_root)
+    {
+        let recent_non_self = store
+            .list_workspaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| PathBuf::from(&w.path))
+            .find(|p| p.is_dir() && !is_inside_harness_repo(p));
+
+        let safe_ws =
+            recent_non_self.unwrap_or_else(|| default_scratch_workspace(&config.data_dir));
+        tracing::info!(
+            "Self-repo guard: CWD is gemini-harness; defaulting active workspace to {}",
+            safe_ws.display()
+        );
+        config.workspace_root = safe_ws;
+    }
+
+    let ws_display = normalize_display_path(&config.workspace_root);
+    let _ = store.upsert_workspace(&ws_display, &workspace_display_name(&config.workspace_root));
+
     let initial_session = match store.list_sessions()?.into_iter().next() {
-        Some(existing) => existing,
-        None => store.create_session(
-            "New Agent Chat",
-            &normalize_display_path(&config.workspace_root),
-        )?,
+        Some(mut existing) => {
+            if !explicit_workspace
+                && !config.allow_self_edit
+                && is_inside_harness_repo(&PathBuf::from(&existing.workspace_root))
+            {
+                let _ = store.update_session_workspace(&existing.id, &ws_display);
+                existing.workspace_root = ws_display.clone();
+            } else {
+                let p = PathBuf::from(&existing.workspace_root);
+                if p.is_dir() {
+                    let _ = store
+                        .upsert_workspace(&existing.workspace_root, &workspace_display_name(&p));
+                }
+            }
+            existing
+        }
+        None => store.create_session("New Agent Chat", &ws_display)?,
     };
 
-    let chrome_path = config.chrome_path.clone().unwrap_or_else(|| {
-        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
-    });
+    let chrome_path = config
+        .chrome_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
     let selectors = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir);
     let browser = BrowserManager::new(
         chrome_path.clone(),
@@ -134,6 +182,12 @@ async fn main() -> Result<()> {
         config.max_auto_turns,
         config.max_tool_result_bytes,
         config.safety_mode,
+    )
+    .with_policy(
+        config.data_dir.clone(),
+        config.allow_self_edit,
+        config.max_instruction_chars,
+        config.default_reasoning.clone(),
     );
 
     // Per-launch 256-bit random session token protecting 127.0.0.1 API & WebSocket
@@ -174,8 +228,8 @@ async fn main() -> Result<()> {
             loop {
                 tokio::time::sleep(Duration::from_secs(4)).await;
                 if let Ok(snap) = b_mon.inspect_health().await {
-                    let changed = last_status.as_ref() != Some(&snap.status)
-                        || last_url != snap.current_url;
+                    let changed =
+                        last_status.as_ref() != Some(&snap.status) || last_url != snap.current_url;
                     if changed {
                         last_status = Some(snap.status.clone());
                         last_url = snap.current_url.clone();
@@ -204,15 +258,18 @@ async fn main() -> Result<()> {
 
     println!("================================================================");
     println!("  Antigravity Gemini Harness running");
-    println!("  Workspace : {}", normalize_display_path(&config.workspace_root));
+    println!(
+        "  Workspace : {}",
+        normalize_display_path(&config.workspace_root)
+    );
     println!("  Open UI   : {ui_url}");
     println!("  Auth Token: {auth_token}");
     println!("================================================================");
 
-    if config.open_app_window {
-        if let Err(e) = launch_app_window(&chrome_path, &ui_url, &config.data_dir) {
-            tracing::warn!("Could not launch standalone app window: {e}");
-        }
+    if config.open_app_window
+        && let Err(e) = launch_app_window(&chrome_path, &ui_url, &config.data_dir)
+    {
+        tracing::warn!("Could not launch standalone app window: {e}");
     }
 
     axum::serve(listener, router)

@@ -1,8 +1,17 @@
 use crate::agent::{AgentOrchestrator, ApprovalDecision, ServerEvent};
 use crate::browser::BrowserManager;
 use crate::config::{HarnessConfig, SafetyMode, normalize_display_path};
+use crate::instructions::{
+    load_instructions, primary_global_agents_path, primary_workspace_agents_path,
+    save_instruction_file, starter_global_agents_md,
+};
+use crate::quota::{QuotaLimits, normalize_model_tier};
 use crate::store::Store;
 use crate::tools::{revert_snapshot, sanitize_filename};
+use crate::workspace::{
+    GitSummary, default_projects_parent, git_summary, is_inside_harness_repo,
+    workspace_display_name,
+};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -41,6 +50,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/switch", post(switch_session))
         .route("/api/sessions/{id}/workspace", post(update_workspace))
+        .route("/api/workspaces", get(list_workspaces_api))
+        .route("/api/workspaces/create", post(create_workspace_api))
+        .route("/api/workspaces/self-edit", post(set_self_edit_api))
+        .route("/api/models", get(list_models_api))
+        .route("/api/models/select", post(select_model_api))
+        .route("/api/quota", get(get_quota_api))
+        .route("/api/quota/config", post(update_quota_config_api))
+        .route("/api/quota/reset", post(reset_quota_api))
+        .route("/api/instructions", get(get_instructions_api))
+        .route("/api/instructions/save", post(save_instructions_api))
         .route("/api/browser/toggle-headless", post(toggle_headless))
         .route("/api/browser/open-url", post(open_browser_url))
         .route("/api/browser/refresh-health", post(refresh_browser_health))
@@ -48,7 +67,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent/stop", post(stop_agent))
         .route("/api/agent/approve/{call_id}", post(approve_tool_call))
         .route("/api/agent/safety-mode", post(set_safety_mode))
-        .route("/api/files/revert/{snapshot_id}", post(revert_file_snapshot))
+        .route(
+            "/api/files/revert/{snapshot_id}",
+            post(revert_file_snapshot),
+        )
         .route("/api/artifacts/{id}", get(serve_artifact))
         .route(
             "/api/upload",
@@ -109,17 +131,15 @@ fn is_authenticated(headers: &HeaderMap, expected: &str) -> bool {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth.strip_prefix("Bearer ")
+        && constant_time_eq(tok.trim(), expected)
     {
-        if let Some(tok) = auth.strip_prefix("Bearer ") {
-            if constant_time_eq(tok.trim(), expected) {
-                return true;
-            }
-        }
+        return true;
     }
-    if let Some(cookie_tok) = extract_cookie_token(headers) {
-        if constant_time_eq(&cookie_tok, expected) {
-            return true;
-        }
+    if let Some(cookie_tok) = extract_cookie_token(headers)
+        && constant_time_eq(&cookie_tok, expected)
+    {
+        return true;
     }
     false
 }
@@ -156,13 +176,13 @@ async fn serve_index(
     if !validate_host(&headers, state.config.port) {
         return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
     }
-    if let Some(tok) = params.get("token") {
-        if constant_time_eq(tok.trim(), &state.auth_token) {
-            let mut resp = Redirect::to("/").into_response();
-            resp.headers_mut()
-                .insert(header::SET_COOKIE, session_cookie_header(&state.auth_token));
-            return resp;
-        }
+    if let Some(tok) = params.get("token")
+        && constant_time_eq(tok.trim(), &state.auth_token)
+    {
+        let mut resp = Redirect::to("/").into_response();
+        resp.headers_mut()
+            .insert(header::SET_COOKIE, session_cookie_header(&state.auth_token));
+        return resp;
     }
     serve_embedded_path("index.html")
 }
@@ -183,7 +203,10 @@ fn serve_embedded_path(path: &str) -> Response {
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             (
-                [(header::CONTENT_TYPE, mime.as_ref()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
                 content.data,
             )
                 .into_response()
@@ -267,10 +290,10 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
         },
     ];
     for ev in init_events {
-        if let Ok(txt) = serde_json::to_string(&ev) {
-            if sink.send(Message::Text(txt.into())).await.is_err() {
-                return;
-            }
+        if let Ok(txt) = serde_json::to_string(&ev)
+            && sink.send(Message::Text(txt.into())).await.is_err()
+        {
+            return;
         }
     }
 
@@ -278,10 +301,10 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Ok(txt) = serde_json::to_string(&ev) {
-                        if sink.send(Message::Text(txt.into())).await.is_err() {
-                            break;
-                        }
+                    if let Ok(txt) = serde_json::to_string(&ev)
+                        && sink.send(Message::Text(txt.into())).await.is_err()
+                    {
+                        break;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -310,12 +333,50 @@ async fn get_state(State(state): State<AppState>, headers: HeaderMap) -> Respons
     let agent = state.orchestrator.status_snapshot().await;
     let active_id = agent.active_session_id.clone();
 
-    let messages = state.store.list_messages(&active_id, false).unwrap_or_default();
-    let all_messages = state.store.list_messages(&active_id, true).unwrap_or_default();
-    let tool_executions = state.store.list_tool_executions(&active_id).unwrap_or_default();
+    let messages = state
+        .store
+        .list_messages(&active_id, false)
+        .unwrap_or_default();
+    let all_messages = state
+        .store
+        .list_messages(&active_id, true)
+        .unwrap_or_default();
+    let tool_executions = state
+        .store
+        .list_tool_executions(&active_id)
+        .unwrap_or_default();
     let snapshots = state.store.list_snapshots(&active_id).unwrap_or_default();
     let artifacts = state.store.list_artifacts(&active_id).unwrap_or_default();
     let browser = state.browser.snapshot().await;
+
+    let active_session = sessions.iter().find(|s| s.id == active_id);
+    let active_ws_path = active_session
+        .map(|s| PathBuf::from(&s.workspace_root))
+        .unwrap_or_else(|| state.config.workspace_root.clone());
+
+    let workspaces = state.store.list_workspaces().unwrap_or_default();
+    let workspace_meta = build_workspace_meta(&state, &active_ws_path).await;
+    let models = state.browser.cached_models().await;
+    let reasoning_level = active_session
+        .and_then(|s| s.reasoning_level.clone())
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+    let model_label = if !browser.active_model.trim().is_empty() {
+        browser.active_model.clone()
+    } else {
+        active_session
+            .and_then(|s| s.model_name.clone())
+            .unwrap_or_else(|| "Gemini Web".to_string())
+    };
+    let active_tier = compute_active_tier(&reasoning_level, &model_label);
+    let quota = state
+        .store
+        .get_quota_summary(Some(&active_id), active_tier)
+        .ok();
+    let instructions = load_instructions(
+        &active_ws_path,
+        &state.config.data_dir,
+        state.config.max_instruction_chars,
+    );
 
     axum::Json(serde_json::json!({
         "sessions": sessions,
@@ -327,6 +388,15 @@ async fn get_state(State(state): State<AppState>, headers: HeaderMap) -> Respons
         "artifacts": artifacts,
         "browser": browser,
         "agent": agent,
+        "workspaces": workspaces,
+        "workspace_meta": workspace_meta,
+        "models": {
+            "activeModel": model_label,
+            "reasoningLevel": reasoning_level,
+            "options": models.options,
+        },
+        "quota": quota,
+        "instructions": instructions,
     }))
     .into_response()
 }
@@ -374,12 +444,12 @@ async fn create_session(
         return err_json(StatusCode::CONFLICT, e.to_string());
     }
 
-    if body.open_new_chat.unwrap_or(true) {
-        if let Ok(snap) = state.browser.new_chat().await {
-            state
-                .orchestrator
-                .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-        }
+    if body.open_new_chat.unwrap_or(true)
+        && let Ok(snap) = state.browser.new_chat().await
+    {
+        state
+            .orchestrator
+            .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
     }
 
     axum::Json(session).into_response()
@@ -425,12 +495,12 @@ async fn switch_session(
         Ok(s) => s,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    if let Some(ref url) = session.gemini_chat_url {
-        if let Ok(snap) = state.browser.navigate(url).await {
-            state
-                .orchestrator
-                .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-        }
+    if let Some(ref url) = session.gemini_chat_url
+        && let Ok(snap) = state.browser.navigate(url).await
+    {
+        state
+            .orchestrator
+            .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
     }
     axum::Json(session).into_response()
 }
@@ -453,19 +523,32 @@ async fn update_workspace(
     if !candidate.is_dir() {
         return err_json(
             StatusCode::BAD_REQUEST,
-            format!("Workspace directory does not exist: {}", candidate.display()),
+            format!(
+                "Workspace directory does not exist: {}",
+                candidate.display()
+            ),
         );
     }
-    let display = normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    let display =
+        normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate.clone()));
+    let _ = state
+        .store
+        .upsert_workspace(&display, &workspace_display_name(&PathBuf::from(&display)));
     if let Err(e) = state.store.update_session_workspace(&id, &display) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Ok(Some(session)) = state.store.get_session(&id) {
+        state.orchestrator.emit(ServerEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        let instructions = load_instructions(
+            &PathBuf::from(&display),
+            &state.config.data_dir,
+            state.config.max_instruction_chars,
+        );
         state
             .orchestrator
-            .emit(ServerEvent::SessionUpdated {
-                session: session.clone(),
-            });
+            .emit(ServerEvent::InstructionsUpdated { instructions });
         return axum::Json(session).into_response();
     }
     err_json(StatusCode::NOT_FOUND, "Session not found")
@@ -486,11 +569,9 @@ async fn toggle_headless(
     }
     match state.browser.set_headless(body.headless).await {
         Ok(snap) => {
-            state
-                .orchestrator
-                .emit(ServerEvent::BrowserStateChanged {
-                    snapshot: snap.clone(),
-                });
+            state.orchestrator.emit(ServerEvent::BrowserStateChanged {
+                snapshot: snap.clone(),
+            });
             axum::Json(snap).into_response()
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -515,7 +596,10 @@ async fn open_browser_url(
         state.browser.new_chat().await
     } else if let Some(url) = body.url {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return err_json(StatusCode::BAD_REQUEST, "URL must start with http:// or https://");
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "URL must start with http:// or https://",
+            );
         }
         state.browser.navigate(&url).await
     } else {
@@ -525,11 +609,9 @@ async fn open_browser_url(
 
     match res {
         Ok(snap) => {
-            state
-                .orchestrator
-                .emit(ServerEvent::BrowserStateChanged {
-                    snapshot: snap.clone(),
-                });
+            state.orchestrator.emit(ServerEvent::BrowserStateChanged {
+                snapshot: snap.clone(),
+            });
             axum::Json(snap).into_response()
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -542,11 +624,9 @@ async fn refresh_browser_health(State(state): State<AppState>, headers: HeaderMa
     }
     match state.browser.inspect_health().await {
         Ok(snap) => {
-            state
-                .orchestrator
-                .emit(ServerEvent::BrowserStateChanged {
-                    snapshot: snap.clone(),
-                });
+            state.orchestrator.emit(ServerEvent::BrowserStateChanged {
+                snapshot: snap.clone(),
+            });
             axum::Json(snap).into_response()
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -634,7 +714,9 @@ async fn revert_file_snapshot(
         return r;
     }
     match revert_snapshot(&state.store, &snapshot_id) {
-        Ok(msg) => axum::Json(serde_json::json!({ "reverted": true, "message": msg })).into_response(),
+        Ok(msg) => {
+            axum::Json(serde_json::json!({ "reverted": true, "message": msg })).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -706,6 +788,9 @@ async fn upload_attachment(
     let _ = std::fs::create_dir_all(&uploads_dir);
 
     while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() != Some("file") && field.file_name().is_none() {
+            continue;
+        }
         let name = field
             .file_name()
             .map(str::to_string)
@@ -738,9 +823,489 @@ async fn upload_attachment(
         }
     }
 
-    err_json(StatusCode::BAD_REQUEST, "No file field found in multipart body")
+    err_json(
+        StatusCode::BAD_REQUEST,
+        "No file field found in multipart body",
+    )
 }
 
 fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": msg.into() }))).into_response()
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": msg.into() })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct WorkspaceMeta {
+    active_path: String,
+    active_name: String,
+    git: Option<GitSummary>,
+    is_self_repo: bool,
+    allow_self_edit: bool,
+    projects_parent: String,
+}
+
+async fn build_workspace_meta(state: &AppState, active_ws: &std::path::Path) -> WorkspaceMeta {
+    WorkspaceMeta {
+        active_path: normalize_display_path(active_ws),
+        active_name: workspace_display_name(active_ws),
+        git: git_summary(active_ws),
+        is_self_repo: is_inside_harness_repo(active_ws),
+        allow_self_edit: state.orchestrator.allow_self_edit().await,
+        projects_parent: normalize_display_path(&default_projects_parent(&state.config.data_dir)),
+    }
+}
+
+fn compute_active_tier(reasoning_level: &str, model_label: &str) -> &'static str {
+    let r = reasoning_level.trim().to_ascii_lowercase();
+    if r == "deep" || r == "thinking" {
+        "thinking"
+    } else if r == "fast" && model_label == "Gemini Web" {
+        "fast"
+    } else {
+        normalize_model_tier(model_label)
+    }
+}
+
+async fn active_session_workspace_path(state: &AppState) -> (String, PathBuf) {
+    let sid = state.orchestrator.active_session_id().await;
+    let ws = state
+        .store
+        .get_session(&sid)
+        .ok()
+        .flatten()
+        .map(|s| PathBuf::from(s.workspace_root))
+        .unwrap_or_else(|| state.config.workspace_root.clone());
+    (sid, ws)
+}
+
+async fn list_workspaces_api(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (_, active_ws) = active_session_workspace_path(&state).await;
+    let workspaces = state.store.list_workspaces().unwrap_or_default();
+    let meta = build_workspace_meta(&state, &active_ws).await;
+    axum::Json(serde_json::json!({
+        "workspaces": workspaces,
+        "workspace_meta": meta,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateWorkspaceReq {
+    name: String,
+    parent_dir: Option<String>,
+    #[serde(default)]
+    git_init: bool,
+    #[serde(default)]
+    create_agents_md: bool,
+    #[serde(default)]
+    switch_active_session: Option<bool>,
+}
+
+async fn create_workspace_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<CreateWorkspaceReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let clean_name = sanitize_filename(body.name.trim());
+    if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid project name");
+    }
+
+    let parent = body
+        .parent_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_projects_parent(&state.config.data_dir));
+
+    let target = parent.join(&clean_name);
+    if is_inside_harness_repo(&target) && !state.orchestrator.allow_self_edit().await {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "Cannot create a project inside the protected gemini-harness repository",
+        );
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to create directory {}: {e}", target.display()),
+        );
+    }
+
+    if body.git_init && !target.join(".git").exists() {
+        let _ = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&target)
+            .output();
+    }
+
+    if body.create_agents_md {
+        let agents_file = target.join("AGENTS.md");
+        if !agents_file.exists() {
+            let content = format!(
+                "# {clean_name} — Workspace Agent Instructions\n\n- Inspect existing files before making edits.\n- Run build and test checks before finishing.\n"
+            );
+            let _ = std::fs::write(&agents_file, content);
+        }
+    }
+
+    let canon = std::fs::canonicalize(&target).unwrap_or(target);
+    let display = normalize_display_path(&canon);
+    let rec = match state.store.upsert_workspace(&display, &clean_name) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let (sid, _) = active_session_workspace_path(&state).await;
+    if body.switch_active_session.unwrap_or(true) {
+        let _ = state.store.update_session_workspace(&sid, &display);
+        if let Ok(Some(session)) = state.store.get_session(&sid) {
+            state
+                .orchestrator
+                .emit(ServerEvent::SessionUpdated { session });
+        }
+        let instructions = load_instructions(
+            &canon,
+            &state.config.data_dir,
+            state.config.max_instruction_chars,
+        );
+        state
+            .orchestrator
+            .emit(ServerEvent::InstructionsUpdated { instructions });
+    }
+
+    let meta = build_workspace_meta(&state, &canon).await;
+    axum::Json(serde_json::json!({
+        "workspace": rec,
+        "workspace_meta": meta,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SelfEditReq {
+    allow_self_edit: bool,
+}
+
+async fn set_self_edit_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SelfEditReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    state
+        .orchestrator
+        .set_allow_self_edit(body.allow_self_edit)
+        .await;
+    let (_, active_ws) = active_session_workspace_path(&state).await;
+    let meta = build_workspace_meta(&state, &active_ws).await;
+    axum::Json(serde_json::json!({
+        "allow_self_edit": body.allow_self_edit,
+        "workspace_meta": meta,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ModelsQuery {
+    refresh: Option<String>,
+}
+
+async fn list_models_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ModelsQuery>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let want_refresh = q.refresh.as_deref() == Some("1") || q.refresh.as_deref() == Some("true");
+    let snap = if want_refresh {
+        match state.browser.list_models().await {
+            Ok(s) => s,
+            Err(_) => state.browser.cached_models().await,
+        }
+    } else {
+        let cached = state.browser.cached_models().await;
+        if cached.options.is_empty() {
+            state.browser.list_models().await.unwrap_or(cached)
+        } else {
+            cached
+        }
+    };
+
+    let (sid, _) = active_session_workspace_path(&state).await;
+    let sess = state.store.get_session(&sid).ok().flatten();
+    let reasoning_level = sess
+        .and_then(|s| s.reasoning_level)
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+
+    axum::Json(serde_json::json!({
+        "activeModel": snap.active_model,
+        "reasoningLevel": reasoning_level,
+        "options": snap.options,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SelectModelReq {
+    #[serde(default)]
+    model: String,
+    reasoning_level: Option<String>,
+}
+
+async fn select_model_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SelectModelReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (sid, _) = active_session_workspace_path(&state).await;
+    let normalized_reasoning = body
+        .reasoning_level
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let outcome = match state
+        .browser
+        .select_model(body.model.trim(), normalized_reasoning.as_deref())
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let model_to_save = if !outcome.active_model.trim().is_empty() {
+        Some(outcome.active_model.as_str())
+    } else if !body.model.trim().is_empty() {
+        Some(body.model.trim())
+    } else {
+        None
+    };
+
+    let _ = state
+        .store
+        .update_session_model(&sid, model_to_save, normalized_reasoning.as_deref());
+
+    let sess = state.store.get_session(&sid).ok().flatten();
+    let effective_reasoning = sess
+        .as_ref()
+        .and_then(|s| s.reasoning_level.clone())
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+
+    let cached = state.browser.cached_models().await;
+    state.orchestrator.emit(ServerEvent::ModelStateChanged {
+        active_model: outcome.active_model.clone(),
+        reasoning_level: effective_reasoning.clone(),
+        options: cached.options.clone(),
+    });
+    if let Some(session) = sess {
+        state
+            .orchestrator
+            .emit(ServerEvent::SessionUpdated { session });
+    }
+
+    let tier = compute_active_tier(&effective_reasoning, &outcome.active_model);
+    if let Ok(quota) = state.store.get_quota_summary(Some(&sid), tier) {
+        state.orchestrator.emit(ServerEvent::QuotaUpdated { quota });
+    }
+
+    axum::Json(serde_json::json!({
+        "matched": outcome.matched,
+        "activeModel": outcome.active_model,
+        "reasoningLevel": effective_reasoning,
+        "options": cached.options,
+    }))
+    .into_response()
+}
+
+async fn get_quota_api(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (sid, _) = active_session_workspace_path(&state).await;
+    let sess = state.store.get_session(&sid).ok().flatten();
+    let reasoning = sess
+        .as_ref()
+        .and_then(|s| s.reasoning_level.clone())
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+    let browser = state.browser.snapshot().await;
+    let model_label = if !browser.active_model.trim().is_empty() {
+        browser.active_model
+    } else {
+        sess.and_then(|s| s.model_name)
+            .unwrap_or_else(|| "Gemini Web".to_string())
+    };
+    let tier = compute_active_tier(&reasoning, &model_label);
+    match state.store.get_quota_summary(Some(&sid), tier) {
+        Ok(q) => axum::Json(q).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct QuotaConfigReq {
+    plan: Option<String>,
+    limits: Option<QuotaLimits>,
+}
+
+async fn update_quota_config_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<QuotaConfigReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let new_limits = if let Some(lim) = body.limits {
+        lim
+    } else if let Some(plan) = body.plan {
+        QuotaLimits::for_preset(&plan)
+    } else {
+        state.store.get_quota_limits()
+    };
+
+    if let Err(e) = state.store.save_quota_limits(&new_limits) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let (sid, _) = active_session_workspace_path(&state).await;
+    let browser = state.browser.snapshot().await;
+    let sess = state.store.get_session(&sid).ok().flatten();
+    let reasoning = sess
+        .as_ref()
+        .and_then(|s| s.reasoning_level.clone())
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+    let tier = compute_active_tier(&reasoning, &browser.active_model);
+    match state.store.get_quota_summary(Some(&sid), tier) {
+        Ok(quota) => {
+            state.orchestrator.emit(ServerEvent::QuotaUpdated {
+                quota: quota.clone(),
+            });
+            axum::Json(quota).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn reset_quota_api(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    if let Err(e) = state.store.reset_quota_counters() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let (sid, _) = active_session_workspace_path(&state).await;
+    let browser = state.browser.snapshot().await;
+    let sess = state.store.get_session(&sid).ok().flatten();
+    let reasoning = sess
+        .as_ref()
+        .and_then(|s| s.reasoning_level.clone())
+        .unwrap_or_else(|| state.config.default_reasoning.clone());
+    let tier = compute_active_tier(&reasoning, &browser.active_model);
+    match state.store.get_quota_summary(Some(&sid), tier) {
+        Ok(quota) => {
+            state.orchestrator.emit(ServerEvent::QuotaUpdated {
+                quota: quota.clone(),
+            });
+            axum::Json(quota).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_instructions_api(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (_, active_ws) = active_session_workspace_path(&state).await;
+    let bundle = load_instructions(
+        &active_ws,
+        &state.config.data_dir,
+        state.config.max_instruction_chars,
+    );
+    let global_path = primary_global_agents_path(&state.config.data_dir);
+    let ws_path = primary_workspace_agents_path(&active_ws);
+    let global_raw = std::fs::read_to_string(&global_path).unwrap_or_default();
+    let workspace_raw = std::fs::read_to_string(&ws_path).unwrap_or_default();
+
+    axum::Json(serde_json::json!({
+        "bundle": bundle,
+        "global_raw": global_raw,
+        "workspace_raw": workspace_raw,
+        "starter_template": starter_global_agents_md(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveInstructionsReq {
+    scope: String,
+    content: String,
+}
+
+async fn save_instructions_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SaveInstructionsReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (_, active_ws) = active_session_workspace_path(&state).await;
+    let scope = body.scope.trim().to_ascii_lowercase();
+    let target_path = match scope.as_str() {
+        "global" => primary_global_agents_path(&state.config.data_dir),
+        "workspace" => {
+            if is_inside_harness_repo(&active_ws) && !state.orchestrator.allow_self_edit().await {
+                return err_json(
+                    StatusCode::FORBIDDEN,
+                    "Active workspace is the protected gemini-harness repository. Unlock self-editing first.",
+                );
+            }
+            primary_workspace_agents_path(&active_ws)
+        }
+        _ => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "scope must be 'global' or 'workspace'",
+            );
+        }
+    };
+
+    if let Err(e) = save_instruction_file(&target_path, &body.content) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let bundle = load_instructions(
+        &active_ws,
+        &state.config.data_dir,
+        state.config.max_instruction_chars,
+    );
+    state.orchestrator.emit(ServerEvent::InstructionsUpdated {
+        instructions: bundle.clone(),
+    });
+
+    axum::Json(serde_json::json!({
+        "saved": normalize_display_path(&target_path),
+        "bundle": bundle,
+    }))
+    .into_response()
 }

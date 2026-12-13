@@ -1,5 +1,7 @@
-use crate::browser::BrowserSnapshot;
+use crate::browser::{BrowserSnapshot, ModelOption};
 use crate::config::SafetyMode;
+use crate::instructions::InstructionsBundle;
+use crate::quota::QuotaSummary;
 use crate::store::{
     ArtifactRecord, MessageRecord, SessionRecord, SnapshotRecord, ToolExecutionRecord,
 };
@@ -66,6 +68,21 @@ pub enum ServerEvent {
     StreamingDelta {
         session_id: String,
         text: String,
+    },
+    ThinkingDelta {
+        session_id: String,
+        thoughts: String,
+    },
+    ModelStateChanged {
+        active_model: String,
+        reasoning_level: String,
+        options: Vec<ModelOption>,
+    },
+    QuotaUpdated {
+        quota: QuotaSummary,
+    },
+    InstructionsUpdated {
+        instructions: InstructionsBundle,
     },
     ToolCallStarted {
         execution: ToolExecutionRecord,
