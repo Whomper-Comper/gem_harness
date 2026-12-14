@@ -697,3 +697,155 @@ fn build3_auto_attach_and_fts5_search_work() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, sess.id);
 }
+
+#[tokio::test]
+async fn build4_discord_bridge_connect_rpc_and_callbacks_work() {
+    use gemini_harness::integrations::discord_bridge::{
+        DISCORD_BOT_UI_PORT, DiscordBridgeConfig, HeartbeatPayload, LongWorkNotifyPayload,
+        is_discord_session_prompt, resolve_non_colliding_port, send_claim_task, send_complete_task,
+        send_long_work_ping, send_ls_heartbeat,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    assert!(is_discord_session_prompt(
+        "[Discord Session Context] channel=dev\nCheck build status"
+    ));
+    assert!(!is_discord_session_prompt("Normal local harness prompt"));
+    assert_eq!(resolve_non_colliding_port(DISCORD_BOT_UI_PORT, true), 3142);
+    assert_eq!(resolve_non_colliding_port(DISCORD_BOT_UI_PORT, false), 3141);
+    assert_eq!(resolve_non_colliding_port(8080, true), 8080);
+
+    // Test Connect-RPC ListConversations & CreateConversation routes
+    let tmp = TempDir::new().unwrap();
+    let cfg = HarnessConfig {
+        port: 3142,
+        workspace_root: tmp.path().to_path_buf(),
+        data_dir: tmp.path().join("data"),
+        ..Default::default()
+    };
+    let store = Store::open_in_memory().unwrap();
+    let session = store
+        .create_session("Initial Chat", &tmp.path().to_string_lossy())
+        .unwrap();
+    let browser = BrowserManager::new(
+        PathBuf::from("nonexistent"),
+        tmp.path().join("profile"),
+        "http://127.0.0.1".to_string(),
+        SelectorsConfig::default(),
+        true,
+    );
+    let executor = ToolExecutor::new(store.clone(), cfg.logs_dir(), cfg.artifacts_dir(), 30);
+    let orchestrator = AgentOrchestrator::new(
+        store.clone(),
+        browser.clone(),
+        executor,
+        session.id,
+        10,
+        8000,
+        SafetyMode::FullAutoDangerGuard,
+    );
+    let token = "discord_bridge_test_token".to_string();
+    let app = build_router(AppState {
+        config: Arc::new(cfg),
+        store,
+        browser,
+        orchestrator,
+        auth_token: Arc::new(token.clone()),
+    });
+
+    let create_req = Request::builder()
+        .method("POST")
+        .uri("/exa.language_server_pb.LanguageServerService/CreateConversation")
+        .header(header::HOST, "127.0.0.1:3142")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"title":"Discord Task"}"#))
+        .unwrap();
+    let create_resp = tower::ServiceExt::oneshot(app.clone(), create_req)
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+
+    let list_req = Request::builder()
+        .method("POST")
+        .uri("/exa.language_server_pb.LanguageServerService/ListConversations")
+        .header(header::HOST, "127.0.0.1:3142")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from("{}"))
+        .unwrap();
+    let list_resp = tower::ServiceExt::oneshot(app, list_req).await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+    assert_eq!(list_json["conversations"].as_array().unwrap().len(), 2);
+
+    // Test localhost HTTP POST callbacks against an ephemeral TCP listener
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let mut seen_paths = Vec::new();
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if let Some(first_line) = req_text.lines().next() {
+                seen_paths.push(first_line.to_string());
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        }
+        seen_paths
+    });
+
+    let bridge_cfg = DiscordBridgeConfig {
+        enabled: true,
+        bot_api_base: format!("http://127.0.0.1:{}", addr.port()),
+        heartbeat_interval_secs: 60,
+        long_work_ping_secs: 45,
+    };
+    assert_eq!(
+        send_ls_heartbeat(
+            &bridge_cfg,
+            &HeartbeatPayload {
+                service: "gemini-harness".to_string(),
+                version: "0.2.5".to_string(),
+                port: 3142,
+                active_sessions: 2,
+            },
+        )
+        .await
+        .unwrap(),
+        200
+    );
+    assert_eq!(
+        send_long_work_ping(
+            &bridge_cfg,
+            &LongWorkNotifyPayload {
+                session_id: "s1".to_string(),
+                message: "working".to_string(),
+                elapsed_secs: 45,
+            },
+        )
+        .await
+        .unwrap(),
+        200
+    );
+    assert_eq!(
+        send_claim_task(&bridge_cfg, "s1", "start").await.unwrap(),
+        200
+    );
+    assert_eq!(
+        send_complete_task(&bridge_cfg, "s1", "done").await.unwrap(),
+        200
+    );
+
+    let seen = server_task.await.unwrap();
+    assert!(seen[0].starts_with("POST /api/v1/ls-heartbeat "));
+    assert!(seen[1].starts_with("POST /api/v1/notify "));
+    assert!(seen[2].starts_with("POST /api/v1/claim-task "));
+    assert!(seen[3].starts_with("POST /api/v1/complete-task "));
+}

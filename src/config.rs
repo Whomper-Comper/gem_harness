@@ -43,6 +43,7 @@ pub struct HarnessConfig {
     pub allow_self_edit: bool,
     pub max_instruction_chars: usize,
     pub default_reasoning: String,
+    pub discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig,
 }
 
 impl Default for HarnessConfig {
@@ -70,6 +71,7 @@ impl Default for HarnessConfig {
             allow_self_edit: false,
             max_instruction_chars: 24_000,
             default_reasoning: "medium".to_string(),
+            discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig::default(),
         }
     }
 }
@@ -95,6 +97,7 @@ struct PartialFileConfig {
     allow_self_edit: Option<bool>,
     max_instruction_chars: Option<usize>,
     default_reasoning: Option<String>,
+    discord_bridge: Option<crate::integrations::discord_bridge::DiscordBridgeConfig>,
 }
 
 impl HarnessConfig {
@@ -255,6 +258,9 @@ impl HarnessConfig {
         }
         if let Some(v) = p.default_reasoning {
             self.default_reasoning = v;
+        }
+        if let Some(v) = p.discord_bridge {
+            self.discord_bridge = v;
         }
     }
 

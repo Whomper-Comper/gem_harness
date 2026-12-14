@@ -2,6 +2,7 @@ pub mod agent;
 pub mod browser;
 pub mod config;
 pub mod instructions;
+pub mod integrations;
 pub mod process_tree;
 pub mod protocol;
 pub mod quota;

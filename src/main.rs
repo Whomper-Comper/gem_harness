@@ -214,7 +214,8 @@ async fn main() -> Result<()> {
     .with_upload_thresholds(
         config.prompt_upload_threshold_bytes,
         config.max_uploaded_tool_result_bytes,
-    );
+    )
+    .with_discord_bridge(config.discord_bridge.clone());
 
     // Per-launch 256-bit random session token protecting 127.0.0.1 API & WebSocket
     let auth_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -268,8 +269,47 @@ async fn main() -> Result<()> {
         });
     }
 
+    let resolved_port = gemini_harness::integrations::discord_bridge::resolve_non_colliding_port(
+        config.port,
+        config.discord_bridge.enabled,
+    );
+    if resolved_port != config.port {
+        tracing::warn!(
+            "Discord bridge enabled: avoiding port {} collision with discord-bot UI; binding to {}",
+            config.port,
+            resolved_port
+        );
+        config.port = resolved_port;
+    }
     let port = config.port;
     let ui_url = format!("http://127.0.0.1:{port}/?token={auth_token}");
+
+    if config.discord_bridge.enabled {
+        let bridge_cfg = config.discord_bridge.clone();
+        let store_hb = store.clone();
+        let hb_port = port;
+        tokio::spawn(async move {
+            let interval = Duration::from_secs(bridge_cfg.heartbeat_interval_secs.max(10));
+            loop {
+                let active_sessions = store_hb.list_sessions().map(|s| s.len()).unwrap_or(0);
+                let payload = gemini_harness::integrations::discord_bridge::HeartbeatPayload {
+                    service: "gemini-harness".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    port: hb_port,
+                    active_sessions,
+                };
+                if let Err(e) = gemini_harness::integrations::discord_bridge::send_ls_heartbeat(
+                    &bridge_cfg,
+                    &payload,
+                )
+                .await
+                {
+                    tracing::debug!("Discord bridge heartbeat skipped/failed: {e}");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
 
     let state = AppState {
         config: Arc::new(config.clone()),

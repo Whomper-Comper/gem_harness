@@ -119,6 +119,7 @@ pub struct AgentOrchestrator {
     default_reasoning: String,
     allow_self_edit: Arc<RwLock<bool>>,
     safety_mode: Arc<RwLock<SafetyMode>>,
+    discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig,
     runtime: Arc<Mutex<RuntimeState>>,
 }
 
@@ -155,6 +156,7 @@ impl AgentOrchestrator {
             default_reasoning: "medium".to_string(),
             allow_self_edit: Arc::new(RwLock::new(false)),
             safety_mode: Arc::new(RwLock::new(safety_mode)),
+            discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig::default(),
             runtime: Arc::new(Mutex::new(RuntimeState {
                 active_session_id: initial_session_id,
                 state: AgentState::Idle,
@@ -190,6 +192,14 @@ impl AgentOrchestrator {
     ) -> Self {
         self.prompt_upload_threshold_bytes = prompt_upload_threshold_bytes;
         self.max_uploaded_tool_result_bytes = max_uploaded_tool_result_bytes;
+        self
+    }
+
+    pub fn with_discord_bridge(
+        mut self,
+        discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig,
+    ) -> Self {
+        self.discord_bridge = discord_bridge;
         self
     }
 
@@ -564,6 +574,71 @@ impl AgentOrchestrator {
     }
 
     async fn execute_loop(
+        &self,
+        session_id: String,
+        prompt: String,
+        attachment_ids: Vec<String>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<RunSummary> {
+        let is_discord_task = self.discord_bridge.enabled
+            && crate::integrations::discord_bridge::is_discord_session_prompt(&prompt);
+        let ping_handle = if is_discord_task {
+            let cfg = self.discord_bridge.clone();
+            let sid = session_id.clone();
+            let summary: String = prompt.chars().take(120).collect();
+            let _ =
+                crate::integrations::discord_bridge::send_claim_task(&cfg, &sid, &summary).await;
+            let ping_secs = cfg.long_work_ping_secs.max(5);
+            Some(tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(ping_secs)).await;
+                    let payload = crate::integrations::discord_bridge::LongWorkNotifyPayload {
+                        session_id: sid.clone(),
+                        message: "Still working on Discord task...".to_string(),
+                        elapsed_secs: started.elapsed().as_secs(),
+                    };
+                    let _ =
+                        crate::integrations::discord_bridge::send_long_work_ping(&cfg, &payload)
+                            .await;
+                }
+            }))
+        } else {
+            None
+        };
+
+        let res = self
+            .execute_loop_inner(session_id.clone(), prompt, attachment_ids, cancel_rx)
+            .await;
+
+        if let Some(handle) = ping_handle {
+            handle.abort();
+        }
+        if is_discord_task {
+            let summary = match &res {
+                Ok(run) => {
+                    if run.final_prose.trim().is_empty() {
+                        format!(
+                            "Completed ({:?}, {} turn(s))",
+                            run.final_state, run.turns_executed
+                        )
+                    } else {
+                        run.final_prose.chars().take(240).collect()
+                    }
+                }
+                Err(e) => format!("Error: {e}"),
+            };
+            let _ = crate::integrations::discord_bridge::send_complete_task(
+                &self.discord_bridge,
+                &session_id,
+                &summary,
+            )
+            .await;
+        }
+        res
+    }
+
+    async fn execute_loop_inner(
         &self,
         session_id: String,
         prompt: String,

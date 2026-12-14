@@ -53,6 +53,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/export", get(export_session_api))
         .route("/api/search", get(search_messages_api))
         .route("/api/files/list", get(list_workspace_files_api))
+        .route(
+            "/exa.language_server_pb.LanguageServerService/ListConversations",
+            post(connect_list_conversations),
+        )
+        .route(
+            "/exa.language_server_pb.LanguageServerService/CreateConversation",
+            post(connect_create_conversation),
+        )
         .route("/api/workspaces", get(list_workspaces_api))
         .route("/api/workspaces/create", post(create_workspace_api))
         .route("/api/workspaces/self-edit", post(set_self_edit_api))
@@ -1728,4 +1736,54 @@ async fn list_workspace_files_api(
     .await
     .unwrap_or_default();
     axum::Json(serde_json::json!({ "files": files })).into_response()
+}
+
+async fn connect_list_conversations(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let sessions = state.store.list_sessions().unwrap_or_default();
+    let conversations = sessions
+        .into_iter()
+        .map(
+            |s| crate::integrations::discord_bridge::ConnectConversationSummary {
+                cascade_id: s.id,
+                title: s.title,
+                workspace_root: s.workspace_root,
+                updated_at: s.updated_at,
+            },
+        )
+        .collect();
+    axum::Json(crate::integrations::discord_bridge::ListConversationsResponse { conversations })
+        .into_response()
+}
+
+async fn connect_create_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<crate::integrations::discord_bridge::CreateConversationRequest>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let title = body
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Discord Conversation".to_string());
+    let (_, active_ws) = active_session_workspace_path(&state).await;
+    let ws = body
+        .workspace_root
+        .filter(|w| !w.trim().is_empty())
+        .unwrap_or_else(|| normalize_display_path(&active_ws));
+    match state.store.create_session(&title, &ws) {
+        Ok(sess) => axum::Json(
+            crate::integrations::discord_bridge::CreateConversationResponse {
+                cascade_id: sess.id,
+                title: sess.title,
+                workspace_root: sess.workspace_root,
+            },
+        )
+        .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

@@ -23,5 +23,5 @@
 - **Use exact declared tool names:** Only emit tools listed in `KNOWN_TOOLS` (`run_command`, `read_file`, `write_file`, `edit_file`, `multi_edit_file`, `file_outline`, `git_status`, `git_diff`, `run_verify`, `list_dir`, `search_files`, `attach_file`, `send_file`, `request_continue`, `ask_user`). Never invent alias tool names like `replace_in_file`.
 
 ## Status
-- Verified Build 3 (`v0.2.4`) implementation (`cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`: 19/19 passing, `node --check web/app.js`).
+- Verified Build 4 (`v0.2.5`) implementation (`cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`: 20/20 passing, `node --check web/app.js`).
 - Helper build-swap script: `scripts/switch-build.ps1` (do not run unprompted when release EXE builds are gated).
