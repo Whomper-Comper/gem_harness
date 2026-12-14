@@ -64,6 +64,8 @@ pub fn build_bootstrap_prompt_rich(ctx: &PromptContext<'_>, user_prompt: &str) -
     let mode_desc = match ctx.safety_mode {
         SafetyMode::FullAutoDangerGuard => "Full Auto + Danger Guard",
         SafetyMode::SafeAuto => "Safe Auto (shell confirmation enabled)",
+        SafetyMode::Turbo => "Turbo (outside-sandbox allowed + Danger Guard)",
+        SafetyMode::Dangerous => "Dangerous (all commands & outside-sandbox allowed)",
     };
 
     let git_line = match git_summary(ctx.workspace_root) {
@@ -148,6 +150,8 @@ Available tools:
 - search_files: {{"tool":"search_files","pattern":"...","path":".","glob":"*.rs"}}
 - attach_file: {{"tool":"attach_file","path":"..."}} (uploads a local file into this chat on the next reply so you can inspect it)
 - send_file: {{"tool":"send_file","path":"...","caption":"..."}} (delivers/previews a file to the user in the local UI)
+- request_continue: {{"tool":"request_continue","reason":"..."}} (asks the harness to automatically send a continue prompt so you can keep thinking or finish a large task)
+- ask_user: {{"tool":"ask_user","title":"...","questions":[{{"id":"q1","prompt":"...","type":"single_select","options":[{{"label":"Option A","description":"..."}}],"allow_custom":true}}]}} (pauses and shows an interactive question card to the user; types: single_select, multi_select, text)
 
 Important rules:
 1. Prefer forward slashes (/) in file paths inside JSON to avoid Windows backslash escaping issues.
@@ -156,7 +160,8 @@ Important rules:
 4. Do NOT open Gemini Canvas, do NOT run cloud Python/code-execution sandboxes, and do NOT simulate or hallucinate tool output. Wait for the harness's automatic [TOOL_RESULTS] reply.
 5. Batch independent read-only calls (read_file, list_dir, search_files) into the same reply to save turns.
 6. Verification discipline: after editing code, run the relevant build/test command and read its real output before claiming success.
-7. When the task is complete or you need user input, reply normally with NO ```antigravity-tool blocks.
+7. Continuation discipline: if work remains on the user's request (more edits, tests, verification, or git steps), NEVER stop with a plain prose update — always emit a tool block or `{{"tool":"request_continue","reason":"..."}}` so the harness automatically continues.
+8. Only reply with NO ```antigravity-tool blocks when the entire task is genuinely finished or you are explicitly waiting for user input.
 </tool_protocol>
 
 <reasoning_directive>
@@ -170,7 +175,7 @@ User Request:
 }
 
 pub fn build_drift_reminder() -> &'static str {
-    "Protocol reminder: emit valid JSON inside ```antigravity-tool blocks (use forward slashes in paths; set \"dangerous\": true for destructive actions). Reply without tool blocks only when finished or asking the user."
+    "Protocol reminder: emit valid JSON inside ```antigravity-tool blocks (use forward slashes in paths; set \"dangerous\": true for destructive actions). If more work remains, emit request_continue instead of stopping. Reply without tool blocks only when finished or asking the user."
 }
 
 pub fn format_tool_results(
@@ -260,8 +265,9 @@ pub fn truncate_head_tail(input: &str, max_bytes: usize, log_path: Option<&str>)
         return input[..end].to_string();
     }
     let avail = max_bytes - note.len();
-    let head_len = floor_char_boundary(input, (avail * 60) / 100);
-    let tail_target = input.len().saturating_sub(avail - (avail * 60) / 100);
+    let head_budget = (avail * 25) / 100;
+    let head_len = floor_char_boundary(input, head_budget);
+    let tail_target = input.len().saturating_sub(avail - head_budget);
     let tail_start = ceil_char_boundary(input, tail_target);
 
     let mut res = String::with_capacity(max_bytes);

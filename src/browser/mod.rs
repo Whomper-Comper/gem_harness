@@ -435,10 +435,27 @@ impl BrowserManager {
 
         let expect_clear = !text.trim().is_empty();
         let mut dispatched =
-            Self::verify_dispatch_inner(&g, prev_count, expect_clear, Duration::from_millis(1200))
+            Self::verify_dispatch_inner(&g, prev_count, expect_clear, Duration::from_millis(1800))
                 .await;
         if !dispatched {
-            // Retry with trusted CDP Input.dispatchKeyEvent Enter
+            // Retry: re-notify Angular/Quill, try clicking an enabled Send button again, then trusted CDP Enter
+            let _: Result<bool> = cdp
+                .eval_js("window.__geminiHarnessBridge.notifyComposerInput()")
+                .await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _: Result<bool> = cdp
+                .eval_js("window.__geminiHarnessBridge.clickSend()")
+                .await;
+            dispatched = Self::verify_dispatch_inner(
+                &g,
+                prev_count,
+                expect_clear,
+                Duration::from_millis(1500),
+            )
+            .await;
+        }
+        if !dispatched {
+            // Final retry with trusted CDP Input.dispatchKeyEvent Enter
             let _: Result<bool> = cdp
                 .eval_js("window.__geminiHarnessBridge.notifyComposerInput()")
                 .await;
@@ -447,7 +464,7 @@ impl BrowserManager {
                 &g,
                 prev_count,
                 expect_clear,
-                Duration::from_millis(1200),
+                Duration::from_millis(2000),
             )
             .await;
         }
@@ -667,13 +684,22 @@ impl BrowserManager {
                     on_stream(last_text.clone());
                 }
 
-                if !poll_res.is_streaming && !last_text.trim().is_empty() {
-                    let stable_needed = if poll_res.has_action_bar {
-                        Duration::from_millis(600)
-                    } else {
-                        Duration::from_millis(1600)
-                    };
-                    if last_change.elapsed() >= stable_needed {
+                if !last_text.trim().is_empty() {
+                    if !poll_res.is_streaming {
+                        let stable_needed = if poll_res.has_action_bar {
+                            Duration::from_millis(1200)
+                        } else {
+                            Duration::from_millis(2800)
+                        };
+                        if last_change.elapsed() >= stable_needed {
+                            return Ok(GeminiTurnOutput {
+                                text: last_text,
+                                thoughts: last_thoughts,
+                            });
+                        }
+                    } else if poll_res.has_action_bar
+                        && last_change.elapsed() >= Duration::from_secs(6)
+                    {
                         return Ok(GeminiTurnOutput {
                             text: last_text,
                             thoughts: last_thoughts,
@@ -762,7 +788,8 @@ impl BrowserManager {
         }
         let active_now = g.active_model.clone();
         for opt in &mut g.cached_models {
-            opt.selected = opt.label.eq_ignore_ascii_case(&active_now);
+            opt.selected = opt.label.eq_ignore_ascii_case(&active_now)
+                || (!query.trim().is_empty() && opt.id.eq_ignore_ascii_case(query.trim()));
         }
         Ok(out)
     }

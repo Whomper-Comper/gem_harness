@@ -52,6 +52,14 @@ struct Cli {
     #[arg(long)]
     safe_auto: bool,
 
+    /// Default to Turbo mode (allow working outside the workspace sandbox)
+    #[arg(long)]
+    turbo: bool,
+
+    /// Default to Dangerous mode (bypass all safety prompts and sandbox limits)
+    #[arg(long)]
+    dangerous: bool,
+
     /// Launch the Antigravity Web UI in a standalone Chrome --app window
     #[arg(long)]
     app: bool,
@@ -86,7 +94,11 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let safety_override = if cli.safe_auto {
+    let safety_override = if cli.dangerous {
+        Some(SafetyMode::Dangerous)
+    } else if cli.turbo {
+        Some(SafetyMode::Turbo)
+    } else if cli.safe_auto {
         Some(SafetyMode::SafeAuto)
     } else {
         None

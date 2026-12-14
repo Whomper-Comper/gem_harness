@@ -13,7 +13,9 @@
   ],
   "stop_button": [
     "button[aria-label='Stop response']",
-    "button[aria-label*='Stop' i]",
+    "button[aria-label='Stop generating']",
+    "button[aria-label*='Stop response' i]",
+    "button[aria-label*='Stop generating' i]",
     "button.stop-button",
     "button[data-test-id='stop-button']"
   ],
@@ -101,24 +103,32 @@
   ],
   "model_picker_trigger": [
     "button[data-test-id='bard-mode-menu-button']",
+    "bard-mode-switcher button.input-area-switch",
     "bard-mode-switcher button",
+    "[data-test-id='bard-mode-switcher'] button",
     "button[aria-label*='Switch model' i]",
-    "button[aria-label*='model' i]",
+    "button[aria-label*='Choose your model' i]",
+    "button[aria-label*='Open mode picker' i]",
     ".logo-pill-btn"
   ],
   "model_picker_menu": [
     "div.mat-mdc-menu-panel[role='menu']",
+    ".cdk-overlay-pane .mat-mdc-menu-panel",
     "[role='listbox']",
     "bard-mode-switcher-menu"
   ],
   "model_picker_option": [
     "button[data-test-id^='bard-mode-option']",
+    ".cdk-overlay-pane button[role='menuitemradio']",
+    ".cdk-overlay-pane button[role='menuitem']",
     ".mat-mdc-menu-panel button[role='menuitemradio']",
     ".mat-mdc-menu-panel button[role='menuitem']",
+    ".cdk-overlay-pane [role='option']",
     "[role='option']"
   ],
   "model_picker_active_label": [
     "button[data-test-id='bard-mode-menu-button'] .logo-pill-label-container",
+    "bard-mode-switcher .input-area-switch-label",
     "bard-mode-switcher .mdc-button__label",
     "button[data-test-id='bard-mode-menu-button'] span",
     ".logo-pill-btn span"

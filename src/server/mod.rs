@@ -7,7 +7,7 @@ use crate::instructions::{
 };
 use crate::quota::{QuotaLimits, normalize_model_tier};
 use crate::store::Store;
-use crate::tools::{revert_snapshot, sanitize_filename};
+use crate::tools::{revert_session_snapshots, revert_snapshot, sanitize_filename};
 use crate::workspace::{
     GitSummary, default_projects_parent, git_summary, is_inside_harness_repo,
     workspace_display_name,
@@ -64,13 +64,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/open-url", post(open_browser_url))
         .route("/api/browser/refresh-health", post(refresh_browser_health))
         .route("/api/agent/prompt", post(submit_prompt))
+        .route("/api/agent/queue", get(list_queue).delete(clear_queue))
+        .route("/api/agent/queue/{id}", delete(remove_queued_message))
         .route("/api/agent/stop", post(stop_agent))
         .route("/api/agent/approve/{call_id}", post(approve_tool_call))
+        .route("/api/agent/answer/{call_id}", post(answer_user_question))
         .route("/api/agent/safety-mode", post(set_safety_mode))
         .route(
             "/api/files/revert/{snapshot_id}",
             post(revert_file_snapshot),
         )
+        .route("/api/files/revert-all", post(revert_all_snapshots))
         .route("/api/artifacts/{id}", get(serve_artifact))
         .route(
             "/api/upload",
@@ -712,9 +716,51 @@ async fn submit_prompt(
         .submit_prompt(sid, body.prompt, body.attachment_ids)
         .await
     {
-        Ok(()) => axum::Json(serde_json::json!({ "accepted": true })).into_response(),
+        Ok(Some(queued)) => axum::Json(serde_json::json!({
+            "accepted": true,
+            "queued": true,
+            "item": queued,
+        }))
+        .into_response(),
+        Ok(None) => axum::Json(serde_json::json!({
+            "accepted": true,
+            "queued": false,
+        }))
+        .into_response(),
         Err(e) => err_json(StatusCode::CONFLICT, e.to_string()),
     }
+}
+
+async fn list_queue(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let queue = state.orchestrator.list_queue().await;
+    axum::Json(serde_json::json!({ "queue": queue })).into_response()
+}
+
+async fn remove_queued_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.orchestrator.remove_queued_message(&id).await {
+        Ok(queue) => {
+            axum::Json(serde_json::json!({ "removed": true, "queue": queue })).into_response()
+        }
+        Err(e) => err_json(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn clear_queue(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let queue = state.orchestrator.clear_queue().await;
+    axum::Json(serde_json::json!({ "cleared": true, "queue": queue })).into_response()
 }
 
 async fn stop_agent(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -737,6 +783,21 @@ async fn approve_tool_call(
         return r;
     }
     match state.orchestrator.resolve_approval(&call_id, body).await {
+        Ok(()) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn answer_user_question(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+    axum::Json(body): axum::Json<crate::agent::QuestionAnswerSubmission>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.orchestrator.resolve_question(&call_id, body).await {
         Ok(()) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err_json(StatusCode::NOT_FOUND, e.to_string()),
     }
@@ -771,6 +832,36 @@ async fn revert_file_snapshot(
         Ok(msg) => {
             axum::Json(serde_json::json!({ "reverted": true, "message": msg })).into_response()
         }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RevertAllReq {
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn revert_all_snapshots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<axum::Json<RevertAllReq>>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let sid = match req.session_id {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => state.orchestrator.active_session_id().await,
+    };
+    match revert_session_snapshots(&state.store, &sid, req.limit) {
+        Ok(messages) => axum::Json(serde_json::json!({
+            "reverted": true,
+            "count": messages.len(),
+            "messages": messages,
+        }))
+        .into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

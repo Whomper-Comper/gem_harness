@@ -13,6 +13,11 @@ pub enum SafetyMode {
     /// Automatically runs read-only tools and workspace file edits, prompting for
     /// non-allowlisted shell commands and any high-risk operations.
     SafeAuto,
+    /// Allows reading, editing, and running commands outside the workspace sandbox
+    /// without prompting, while still enforcing Danger Guard on destructive commands.
+    Turbo,
+    /// Bypasses all safety prompts and workspace boundaries (allows all commands).
+    Dangerous,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

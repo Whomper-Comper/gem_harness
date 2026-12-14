@@ -18,5 +18,9 @@
 - Unit & Headless Chrome E2E tests: `cargo test --all-targets`
 - Check / Dev run: `cargo check --all-targets` / `cargo run -- --no-browser`
 
+## Continuation & Tool-Loop Discipline
+- **Always emit `request_continue` if work remains:** Never stop mid-task with a status update when more edits, tests, or git steps remain. If a turn runs near a limit or needs another step without running a mutating tool, emit `{"tool": "request_continue", "reason": "..."}` so the harness automatically continues execution.
+- **Use exact declared tool names:** Only emit tools listed in `KNOWN_TOOLS` (`run_command`, `read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `attach_file`, `send_file`, `request_continue`, `ask_user`). Never invent alias tool names like `replace_in_file`.
+
 ## Status
 - Verified v0.2 implementation (`src/workspace.rs`, `src/instructions.rs`, `src/quota.rs`, `src/protocol/prompt.rs`, `src/tools/safety.rs`, `src/store/db.rs`, `src/browser/*`, `src/agent/*`, `src/server/mod.rs`, `web/*`, and `tests/*`).

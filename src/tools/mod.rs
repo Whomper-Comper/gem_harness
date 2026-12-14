@@ -136,6 +136,30 @@ impl ToolExecutor {
             ToolKind::SendFile { path, caption } => {
                 self.exec_send_file(session_id, workspace_root, path, caption.as_deref())
             }
+            ToolKind::RequestContinue { reason } => {
+                let note = reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Continue from where you left off.");
+                ToolExecutionOutcome {
+                    status: "succeeded".to_string(),
+                    summary: format!("Auto-continue: {note}"),
+                    output: format!("[AUTO_CONTINUE] {note}"),
+                    exit_code: None,
+                    log_path: None,
+                    diff: None,
+                    snapshot_id: None,
+                    file_path: None,
+                    added_lines: 0,
+                    removed_lines: 0,
+                    attach_path: None,
+                    delivered_artifact: None,
+                }
+            }
+            ToolKind::AskUser { .. } => ToolExecutionOutcome::failed(
+                "ask_user must be handled by AgentOrchestrator",
+                "ask_user was dispatched to ToolExecutor directly",
+            ),
         }
     }
 
@@ -986,6 +1010,30 @@ pub fn revert_snapshot(store: &Store, snapshot_id: &str) -> Result<String> {
 
     store.mark_snapshot_reverted(snapshot_id)?;
     Ok(format!("Reverted {}", snap.file_path))
+}
+
+pub fn revert_session_snapshots(
+    store: &Store,
+    session_id: &str,
+    limit: Option<usize>,
+) -> Result<Vec<String>> {
+    // list_snapshots returns snapshots newest-first (ORDER BY rowid DESC), which is the exact
+    // reverse-chronological order required to safely unwind multiple edits to the same file.
+    let snapshots = store.list_snapshots(session_id)?;
+    let mut reverted = Vec::new();
+    for snap in snapshots {
+        if snap.reverted {
+            continue;
+        }
+        let msg = revert_snapshot(store, &snap.id)?;
+        reverted.push(msg);
+        if let Some(max_n) = limit
+            && reverted.len() >= max_n
+        {
+            break;
+        }
+    }
+    Ok(reverted)
 }
 
 /// Resolves a relative or absolute path against `workspace_root`, handling both

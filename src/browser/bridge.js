@@ -301,18 +301,54 @@
     return { text: md, thoughts, hasActionBar };
   }
 
+  function cleanElementLines(el) {
+    if (!el) return [];
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll("mat-icon, svg, [aria-hidden='true']").forEach((n) => n.remove());
+    const raw = (clone.innerText || clone.textContent || "").trim();
+    return raw
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
   function readActiveModelLabel() {
     const labelEl = firstMatch(S.model_picker_active_label, document, true);
     if (labelEl) {
-      const txt = (labelEl.innerText || labelEl.textContent || "").trim();
-      if (txt) return txt.split("\n")[0].trim();
+      const lines = cleanElementLines(labelEl);
+      if (lines.length > 0) return lines[0];
     }
     const trig = firstMatch(S.model_picker_trigger, document, true);
     if (trig) {
-      const txt = (trig.innerText || trig.textContent || trig.getAttribute("aria-label") || "").trim();
-      if (txt) return txt.split("\n")[0].trim();
+      const lines = cleanElementLines(trig);
+      if (lines.length > 0) return lines[0];
+      const aria = (trig.getAttribute("aria-label") || "").trim();
+      if (aria) return aria.split("\n")[0].trim();
     }
     return "";
+  }
+
+  async function waitForModelOptions(timeoutMs = 1200) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const els = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+      if (els.length > 0) return els;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    return queryAllFirst(S.model_picker_option, document).filter(isVisible);
+  }
+
+  function closeModelMenuIfOpen(trigger) {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    const backdrop = document.querySelector(".cdk-overlay-backdrop");
+    if (backdrop && isVisible(backdrop)) {
+      backdrop.click();
+      return;
+    }
+    const menu = firstMatch(S.model_picker_menu, document, true);
+    if (menu && isVisible(menu) && trigger) {
+      trigger.click();
+    }
   }
 
   window.__geminiHarnessBridge = {
@@ -454,11 +490,16 @@
       return true;
     },
 
-    clickSend() {
-      const btn = firstMatch(S.send_button, document, true);
-      if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
-        btn.click();
-        return true;
+    async clickSend() {
+      const deadline = Date.now() + 900;
+      while (Date.now() < deadline) {
+        const btn = firstMatch(S.send_button, document, true);
+        if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+          btn.scrollIntoView({ block: "nearest" });
+          btn.click();
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 60));
       }
       const composer = firstMatch(S.composer, document, true);
       if (composer) {
@@ -554,10 +595,10 @@
       let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
       let openedMenu = false;
       if (optionsEls.length === 0) {
+        trigger.scrollIntoView({ block: "nearest" });
         trigger.click();
         openedMenu = true;
-        await new Promise((r) => setTimeout(r, 180));
-        optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+        optionsEls = await waitForModelOptions(1200);
       }
 
       const activeNow = readActiveModelLabel() || activeBefore;
@@ -565,27 +606,20 @@
       const seen = new Set();
 
       for (const el of optionsEls) {
-        const lines = (el.innerText || el.textContent || "")
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const lines = cleanElementLines(el);
         if (lines.length === 0) continue;
         const label = lines[0];
         const description = lines.slice(1).join(" — ");
         const id = el.getAttribute("data-test-id") || el.getAttribute("data-value") || label;
         if (seen.has(label.toLowerCase())) continue;
         seen.add(label.toLowerCase());
-        const ariaChecked = el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true" || el.classList.contains("selected") || el.classList.contains("is-selected");
+        const ariaChecked = el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true" || el.classList.contains("selected") || el.classList.contains("is-selected") || Boolean(el.querySelector("[aria-checked='true'], .selected, .check-icon"));
         const selected = ariaChecked || (activeNow && label.toLowerCase() === activeNow.toLowerCase());
         options.push({ id, label, description, selected: Boolean(selected) });
       }
 
       if (openedMenu) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-        const menu = firstMatch(S.model_picker_menu, document, true);
-        if (menu && isVisible(menu)) {
-          trigger.click();
-        }
+        closeModelMenuIfOpen(trigger);
       }
 
       return {
@@ -604,21 +638,21 @@
         if (trigger) {
           let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
           if (optionsEls.length === 0) {
+            trigger.scrollIntoView({ block: "nearest" });
             trigger.click();
-            await new Promise((r) => setTimeout(r, 180));
-            optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
+            optionsEls = await waitForModelOptions(1200);
           }
 
           let target = optionsEls.find((el) => {
             const id = (el.getAttribute("data-test-id") || el.getAttribute("data-value") || "").toLowerCase();
-            const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
-            const firstLine = (txt.split("\n")[0] || "").trim();
+            const lines = cleanElementLines(el);
+            const firstLine = (lines[0] || "").toLowerCase();
             return id === q || firstLine === q;
           });
           if (!target) {
             target = optionsEls.find((el) => {
               const id = (el.getAttribute("data-test-id") || el.getAttribute("data-value") || "").toLowerCase();
-              const txt = (el.innerText || el.textContent || "").toLowerCase();
+              const txt = cleanElementLines(el).join(" ").toLowerCase();
               return id.includes(q) || txt.includes(q);
             });
           }
@@ -626,9 +660,9 @@
           if (target) {
             target.click();
             matched = true;
-            await new Promise((r) => setTimeout(r, 160));
+            await new Promise((r) => setTimeout(r, 250));
           } else {
-            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+            closeModelMenuIfOpen(trigger);
           }
         }
       }

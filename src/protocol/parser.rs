@@ -11,7 +11,36 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "search_files",
     "attach_file",
     "send_file",
+    "request_continue",
+    "ask_user",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserQuestionItem {
+    pub id: String,
+    pub prompt: String,
+    #[serde(rename = "type", default = "default_question_type")]
+    pub question_type: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default = "default_true")]
+    pub allow_custom: bool,
+}
+
+fn default_question_type() -> String {
+    "single_select".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case")]
@@ -60,6 +89,16 @@ pub enum ToolKind {
         #[serde(default)]
         caption: Option<String>,
     },
+    RequestContinue {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    AskUser {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        questions: Vec<UserQuestionItem>,
+    },
 }
 
 fn default_dot() -> String {
@@ -81,6 +120,8 @@ impl ToolKind {
             ToolKind::SearchFiles { .. } => "search_files",
             ToolKind::AttachFile { .. } => "attach_file",
             ToolKind::SendFile { .. } => "send_file",
+            ToolKind::RequestContinue { .. } => "request_continue",
+            ToolKind::AskUser { .. } => "ask_user",
         }
     }
 
@@ -99,6 +140,8 @@ impl ToolKind {
                 | ToolKind::SearchFiles { .. }
                 | ToolKind::AttachFile { .. }
                 | ToolKind::SendFile { .. }
+                | ToolKind::RequestContinue { .. }
+                | ToolKind::AskUser { .. }
         )
     }
 }

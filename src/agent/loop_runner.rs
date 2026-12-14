@@ -1,8 +1,10 @@
 use crate::agent::events::{
-    AgentState, AgentStatusSnapshot, ApprovalDecision, PendingApproval, ServerEvent,
+    AgentState, AgentStatusSnapshot, ApprovalDecision, PendingApproval, PendingQuestion,
+    QuestionAnswerSubmission, QueuedMessage, ServerEvent,
 };
 use crate::browser::{BrowserManager, BrowserStatus};
 use crate::config::{SafetyMode, default_data_dir, normalize_display_path};
+use crate::protocol::ToolKind;
 use crate::protocol::{
     PromptContext, ToolResultEnvelope, build_bootstrap_prompt_rich, format_tool_results,
     parse_response,
@@ -12,15 +14,22 @@ use crate::store::{SessionRecord, Store, ToolExecutionRecord};
 use crate::tools::{SafetyDecision, ToolExecutor, evaluate_safety_with_policy};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
+use futures_util::future::join_all;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot, watch};
+use uuid::Uuid;
 
 struct PendingEntry {
     info: PendingApproval,
     tx: oneshot::Sender<ApprovalDecision>,
+}
+
+struct PendingQuestionEntry {
+    info: PendingQuestion,
+    tx: oneshot::Sender<QuestionAnswerSubmission>,
 }
 
 struct RuntimeState {
@@ -31,6 +40,8 @@ struct RuntimeState {
     running: bool,
     cancel_tx: Option<watch::Sender<bool>>,
     pending_approvals: HashMap<String, PendingEntry>,
+    pending_questions: HashMap<String, PendingQuestionEntry>,
+    queued_messages: VecDeque<QueuedMessage>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +106,8 @@ impl AgentOrchestrator {
                 running: false,
                 cancel_tx: None,
                 pending_approvals: HashMap::new(),
+                pending_questions: HashMap::new(),
+                queued_messages: VecDeque::new(),
             })),
         }
     }
@@ -143,6 +156,12 @@ impl AgentOrchestrator {
                 .values()
                 .map(|e| e.info.clone())
                 .collect(),
+            pending_questions: rt
+                .pending_questions
+                .values()
+                .map(|e| e.info.clone())
+                .collect(),
+            queued_messages: rt.queued_messages.iter().cloned().collect(),
             detail: rt.detail.clone(),
         }
     }
@@ -204,6 +223,25 @@ impl AgentOrchestrator {
         Ok(())
     }
 
+    pub async fn resolve_question(
+        &self,
+        call_id: &str,
+        submission: QuestionAnswerSubmission,
+    ) -> Result<()> {
+        let entry = {
+            let mut rt = self.runtime.lock().await;
+            rt.pending_questions.remove(call_id)
+        };
+        let Some(entry) = entry else {
+            return Err(anyhow!("No pending question found for call_id '{call_id}'"));
+        };
+        let _ = entry.tx.send(submission);
+        self.emit(ServerEvent::UserQuestionResolved {
+            call_id: call_id.to_string(),
+        });
+        Ok(())
+    }
+
     pub async fn stop(&self) -> Result<()> {
         {
             let mut rt = self.runtime.lock().await;
@@ -220,9 +258,61 @@ impl AgentOrchestrator {
                     approved: false,
                 });
             }
+            for (call_id, entry) in rt.pending_questions.drain() {
+                let _ = entry.tx.send(QuestionAnswerSubmission {
+                    answers: HashMap::new(),
+                    skipped: true,
+                });
+                self.emit(ServerEvent::UserQuestionResolved { call_id });
+            }
         }
         let _ = self.browser.stop_generation().await;
         Ok(())
+    }
+
+    pub async fn list_queue(&self) -> Vec<QueuedMessage> {
+        self.runtime
+            .lock()
+            .await
+            .queued_messages
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn remove_queued_message(&self, id: &str) -> Result<Vec<QueuedMessage>> {
+        let (sid, queue, removed) = {
+            let mut rt = self.runtime.lock().await;
+            let before = rt.queued_messages.len();
+            rt.queued_messages.retain(|q| q.id != id);
+            let removed = rt.queued_messages.len() < before;
+            (
+                rt.active_session_id.clone(),
+                rt.queued_messages.iter().cloned().collect::<Vec<_>>(),
+                removed,
+            )
+        };
+        if !removed {
+            return Err(anyhow!("Queued message '{id}' not found"));
+        }
+        self.emit(ServerEvent::QueueUpdated {
+            session_id: sid,
+            queue: queue.clone(),
+        });
+        Ok(queue)
+    }
+
+    pub async fn clear_queue(&self) -> Vec<QueuedMessage> {
+        let sid = {
+            let mut rt = self.runtime.lock().await;
+            rt.queued_messages.clear();
+            rt.active_session_id.clone()
+        };
+        self.emit(ServerEvent::QueueUpdated {
+            session_id: sid,
+            queue: Vec::new(),
+        });
+        Vec::new()
     }
 
     pub async fn submit_prompt(
@@ -230,17 +320,26 @@ impl AgentOrchestrator {
         session_id: String,
         prompt: String,
         attachment_ids: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<QueuedMessage>> {
         if prompt.trim().is_empty() && attachment_ids.is_empty() {
             return Err(anyhow!("Prompt cannot be empty"));
         }
 
-        let cancel_rx = {
+        let initial_cancel_rx = {
             let mut rt = self.runtime.lock().await;
             if rt.running {
-                return Err(anyhow!(
-                    "Agent is already running. Wait for completion or click Stop."
-                ));
+                let item = QueuedMessage {
+                    id: format!("q_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                    session_id: session_id.clone(),
+                    prompt,
+                    attachment_ids,
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                rt.queued_messages.push_back(item.clone());
+                let queue: Vec<QueuedMessage> = rt.queued_messages.iter().cloned().collect();
+                drop(rt);
+                self.emit(ServerEvent::QueueUpdated { session_id, queue });
+                return Ok(Some(item));
             }
             let (tx, rx) = watch::channel(false);
             rt.active_session_id = session_id.clone();
@@ -249,35 +348,76 @@ impl AgentOrchestrator {
             rt.cancel_tx = Some(tx);
             rx
         };
-
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = this
-                .execute_loop(session_id.clone(), prompt, attachment_ids, cancel_rx)
-                .await
-            {
-                tracing::error!("Agent loop error: {e}");
-                this.emit(ServerEvent::StreamingDelta {
-                    session_id: session_id.clone(),
-                    text: String::new(),
-                });
-                this.emit(ServerEvent::ThinkingDelta {
-                    session_id: session_id.clone(),
-                    thoughts: String::new(),
-                });
-                this.set_state(&session_id, AgentState::Error, 0, Some(e.to_string()))
+            let mut current_sid = session_id;
+            let mut current_prompt = prompt;
+            let mut current_attachments = attachment_ids;
+            let mut current_cancel_rx = initial_cancel_rx;
+
+            loop {
+                let run_result = this
+                    .execute_loop(
+                        current_sid.clone(),
+                        current_prompt,
+                        current_attachments,
+                        current_cancel_rx.clone(),
+                    )
                     .await;
-                this.emit(ServerEvent::Error {
-                    session_id: Some(session_id),
-                    message: e.to_string(),
-                });
+
+                let was_cancelled = *current_cancel_rx.borrow();
+                if let Err(e) = run_result {
+                    tracing::error!("Agent loop error: {e}");
+                    this.emit(ServerEvent::StreamingDelta {
+                        session_id: current_sid.clone(),
+                        text: String::new(),
+                    });
+                    this.emit(ServerEvent::ThinkingDelta {
+                        session_id: current_sid.clone(),
+                        thoughts: String::new(),
+                    });
+                    this.set_state(&current_sid, AgentState::Error, 0, Some(e.to_string()))
+                        .await;
+                    this.emit(ServerEvent::Error {
+                        session_id: Some(current_sid.clone()),
+                        message: e.to_string(),
+                    });
+                }
+
+                // Drain next queued message automatically unless user explicitly stopped the run
+                let next_job = {
+                    let mut rt = this.runtime.lock().await;
+                    if !was_cancelled && let Some(next_item) = rt.queued_messages.pop_front() {
+                        let (tx, rx) = watch::channel(false);
+                        rt.active_session_id = next_item.session_id.clone();
+                        rt.auto_turn = 0;
+                        rt.cancel_tx = Some(tx);
+                        let remaining: Vec<QueuedMessage> =
+                            rt.queued_messages.iter().cloned().collect();
+                        Some((next_item, rx, remaining))
+                    } else {
+                        rt.running = false;
+                        rt.cancel_tx = None;
+                        None
+                    }
+                };
+
+                if let Some((next_item, next_rx, remaining)) = next_job {
+                    this.emit(ServerEvent::QueueUpdated {
+                        session_id: next_item.session_id.clone(),
+                        queue: remaining,
+                    });
+                    current_sid = next_item.session_id;
+                    current_prompt = next_item.prompt;
+                    current_attachments = next_item.attachment_ids;
+                    current_cancel_rx = next_rx;
+                } else {
+                    break;
+                }
             }
-            let mut rt = this.runtime.lock().await;
-            rt.running = false;
-            rt.cancel_tx = None;
         });
 
-        Ok(())
+        Ok(None)
     }
 
     /// Runs a prompt synchronously to completion (primarily used by E2E tests and CLI mode).
@@ -642,7 +782,7 @@ impl AgentOrchestrator {
                 });
             }
 
-            // Execute parsed tool calls sequentially
+            // Execute parsed tool calls (parallelize pure read-only batches; run others sequentially)
             self.set_state(&session.id, AgentState::ExecutingTools, auto_turn + 1, None)
                 .await;
 
@@ -652,66 +792,101 @@ impl AgentOrchestrator {
             let mut prior_mutating_blocked = false;
             let mut repeated_error_paused = false;
 
-            for call in &parsed.tool_calls {
-                if *cancel_rx.borrow() {
-                    break;
-                }
-
-                let mode = self.safety_mode().await;
-                let allow_self_edit = self.allow_self_edit().await;
-                let safety =
-                    evaluate_safety_with_policy(call, &workspace_root, mode, allow_self_edit);
-                let needs_approval = safety.requires_approval();
-
-                let mut exec_rec = ToolExecutionRecord {
-                    id: call.call_id.clone(),
-                    session_id: session.id.clone(),
-                    turn_number: (auto_turn + 1) as i64,
-                    tool_name: call.kind.name().to_string(),
-                    args_json: call.raw_json.clone(),
-                    status: if prior_mutating_blocked {
-                        "skipped".to_string()
-                    } else if needs_approval {
-                        "awaiting_approval".to_string()
-                    } else {
-                        "running".to_string()
-                    },
-                    dangerous: call.dangerous || needs_approval,
-                    danger_reason: if needs_approval {
-                        Some(safety.reasons().join("; "))
-                    } else {
-                        call.danger_reason.clone()
-                    },
-                    summary: None,
-                    output: None,
-                    log_path: None,
-                    diff: None,
-                    snapshot_id: None,
-                    exit_code: None,
-                    created_at: Utc::now().to_rfc3339(),
-                    finished_at: None,
-                };
-                let _ = self.store.insert_tool_execution(&exec_rec);
-                self.emit(ServerEvent::ToolCallStarted {
-                    execution: exec_rec.clone(),
+            let batch_mode = self.safety_mode().await;
+            let batch_allow_self_edit = self.allow_self_edit().await;
+            let is_parallel_read_only_batch = parsed.tool_calls.len() > 1
+                && parsed.tool_calls.iter().all(|c| {
+                    matches!(
+                        c.kind,
+                        ToolKind::ReadFile { .. }
+                            | ToolKind::ListDir { .. }
+                            | ToolKind::SearchFiles { .. }
+                    ) && !evaluate_safety_with_policy(
+                        c,
+                        &workspace_root,
+                        batch_mode,
+                        batch_allow_self_edit,
+                    )
+                    .requires_approval()
                 });
 
-                // Skip remaining calls in this turn if an earlier mutating call failed or was denied
-                if prior_mutating_blocked {
-                    let msg = "Skipped because an earlier mutating tool call in this turn failed or was denied by the user.".to_string();
+            if is_parallel_read_only_batch {
+                let mut started_recs: Vec<ToolExecutionRecord> =
+                    Vec::with_capacity(parsed.tool_calls.len());
+                for call in &parsed.tool_calls {
+                    let exec_rec = ToolExecutionRecord {
+                        id: call.call_id.clone(),
+                        session_id: session.id.clone(),
+                        turn_number: (auto_turn + 1) as i64,
+                        tool_name: call.kind.name().to_string(),
+                        args_json: call.raw_json.clone(),
+                        dangerous: call.dangerous,
+                        danger_reason: call.danger_reason.clone(),
+                        status: "running".to_string(),
+                        summary: None,
+                        output: None,
+                        log_path: None,
+                        diff: None,
+                        snapshot_id: None,
+                        exit_code: None,
+                        created_at: Utc::now().to_rfc3339(),
+                        finished_at: None,
+                    };
+                    let _ = self.store.insert_tool_execution(&exec_rec);
+                    self.emit(ServerEvent::ToolCallStarted {
+                        execution: exec_rec.clone(),
+                    });
+                    started_recs.push(exec_rec);
+                }
+
+                let futs = parsed.tool_calls.iter().map(|call| {
+                    let ev_this = self.clone();
+                    let ev_emit = self.clone();
+                    let ev_sid = session.id.clone();
+                    let ev_emit_sid = session.id.clone();
+                    let ev_cid = call.call_id.clone();
+                    let ws = workspace_root.clone();
+                    let cancel_clone = cancel_rx.clone();
+                    async move {
+                        let outcome = ev_this
+                            .executor
+                            .execute(
+                                &ev_sid,
+                                &ws,
+                                call,
+                                move |chunk| {
+                                    ev_emit.emit(ServerEvent::ToolOutputChunk {
+                                        session_id: ev_emit_sid.clone(),
+                                        call_id: ev_cid.clone(),
+                                        chunk,
+                                    });
+                                },
+                                cancel_clone,
+                            )
+                            .await;
+                        (call, outcome)
+                    }
+                });
+
+                let outcomes = join_all(futs).await;
+                for (mut exec_rec, (call, outcome)) in started_recs.into_iter().zip(outcomes) {
                     let _ = self.store.update_tool_execution(
                         &exec_rec.id,
-                        "skipped",
-                        Some("Skipped due to prior failure/denial"),
-                        Some(&msg),
-                        None,
-                        None,
-                        None,
-                        None,
+                        &outcome.status,
+                        Some(&outcome.summary),
+                        Some(&outcome.output),
+                        outcome.log_path.as_deref(),
+                        outcome.diff.as_deref(),
+                        outcome.snapshot_id.as_deref(),
+                        outcome.exit_code,
                     );
-                    exec_rec.status = "skipped".to_string();
-                    exec_rec.summary = Some("Skipped due to prior failure/denial".to_string());
-                    exec_rec.output = Some(msg.clone());
+                    exec_rec.status = outcome.status.clone();
+                    exec_rec.summary = Some(outcome.summary.clone());
+                    exec_rec.output = Some(outcome.output.clone());
+                    exec_rec.log_path = outcome.log_path.clone();
+                    exec_rec.diff = outcome.diff.clone();
+                    exec_rec.snapshot_id = outcome.snapshot_id.clone();
+                    exec_rec.exit_code = outcome.exit_code;
                     exec_rec.finished_at = Some(Utc::now().to_rfc3339());
                     self.emit(ServerEvent::ToolCallFinished {
                         execution: exec_rec,
@@ -719,75 +894,75 @@ impl AgentOrchestrator {
                     results.push(ToolResultEnvelope {
                         call_id: call.call_id.clone(),
                         tool_name: call.kind.name().to_string(),
-                        status: "skipped".to_string(),
-                        exit_code: None,
-                        summary: "Skipped due to prior error/denial".to_string(),
-                        output: msg,
-                        log_path: None,
+                        status: outcome.status,
+                        exit_code: outcome.exit_code,
+                        summary: outcome.summary,
+                        output: outcome.output,
+                        log_path: outcome.log_path,
                     });
-                    continue;
                 }
+                consecutive_same_error = None;
+            } else {
+                for call in &parsed.tool_calls {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
 
-                // Hybrid danger confirmation gate
-                if let SafetyDecision::RequireApproval { reasons } = safety {
-                    self.set_state(
-                        &session.id,
-                        AgentState::AwaitingApproval,
-                        auto_turn + 1,
-                        Some(format!("Awaiting approval for {}", call.kind.name())),
-                    )
-                    .await;
+                    let mode = self.safety_mode().await;
+                    let allow_self_edit = self.allow_self_edit().await;
+                    let safety =
+                        evaluate_safety_with_policy(call, &workspace_root, mode, allow_self_edit);
+                    let needs_approval = safety.requires_approval();
 
-                    let (tx, rx) = oneshot::channel();
-                    let approval = PendingApproval {
-                        call_id: call.call_id.clone(),
+                    let mut exec_rec = ToolExecutionRecord {
+                        id: call.call_id.clone(),
                         session_id: session.id.clone(),
+                        turn_number: (auto_turn + 1) as i64,
                         tool_name: call.kind.name().to_string(),
                         args_json: call.raw_json.clone(),
-                        reasons: reasons.clone(),
-                    };
-                    {
-                        let mut rt = self.runtime.lock().await;
-                        rt.pending_approvals.insert(
-                            call.call_id.clone(),
-                            PendingEntry {
-                                info: approval.clone(),
-                                tx,
-                            },
-                        );
-                    }
-                    self.emit(ServerEvent::ConfirmationRequired { approval });
-
-                    let decision = match rx.await {
-                        Ok(d) => d,
-                        Err(_) => ApprovalDecision {
-                            approved: false,
-                            note: Some("Approval channel cancelled".to_string()),
+                        status: if prior_mutating_blocked {
+                            "skipped".to_string()
+                        } else if needs_approval {
+                            "awaiting_approval".to_string()
+                        } else {
+                            "running".to_string()
                         },
+                        dangerous: call.dangerous || needs_approval,
+                        danger_reason: if needs_approval {
+                            Some(safety.reasons().join("; "))
+                        } else {
+                            call.danger_reason.clone()
+                        },
+                        summary: None,
+                        output: None,
+                        log_path: None,
+                        diff: None,
+                        snapshot_id: None,
+                        exit_code: None,
+                        created_at: Utc::now().to_rfc3339(),
+                        finished_at: None,
                     };
+                    let _ = self.store.insert_tool_execution(&exec_rec);
+                    self.emit(ServerEvent::ToolCallStarted {
+                        execution: exec_rec.clone(),
+                    });
 
-                    if !decision.approved {
-                        let note_str = decision
-                            .note
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| format!(" User note: {s}"))
-                            .unwrap_or_default();
-                        let deny_out =
-                            format!("User denied execution of {}.{}", call.kind.name(), note_str);
+                    // Skip remaining calls in this turn if an earlier mutating call failed or was denied
+                    if prior_mutating_blocked {
+                        let msg = "Skipped because an earlier mutating tool call in this turn failed or was denied by the user.".to_string();
                         let _ = self.store.update_tool_execution(
                             &exec_rec.id,
-                            "denied",
-                            Some("Denied by user"),
-                            Some(&deny_out),
+                            "skipped",
+                            Some("Skipped due to prior failure/denial"),
+                            Some(&msg),
                             None,
                             None,
                             None,
                             None,
                         );
-                        exec_rec.status = "denied".to_string();
-                        exec_rec.summary = Some("Denied by user".to_string());
-                        exec_rec.output = Some(deny_out.clone());
+                        exec_rec.status = "skipped".to_string();
+                        exec_rec.summary = Some("Skipped due to prior failure/denial".to_string());
+                        exec_rec.output = Some(msg.clone());
                         exec_rec.finished_at = Some(Utc::now().to_rfc3339());
                         self.emit(ServerEvent::ToolCallFinished {
                             execution: exec_rec,
@@ -795,127 +970,339 @@ impl AgentOrchestrator {
                         results.push(ToolResultEnvelope {
                             call_id: call.call_id.clone(),
                             tool_name: call.kind.name().to_string(),
-                            status: "denied".to_string(),
+                            status: "skipped".to_string(),
                             exit_code: None,
-                            summary: "Denied by user".to_string(),
-                            output: deny_out,
+                            summary: "Skipped due to prior error/denial".to_string(),
+                            output: msg,
                             log_path: None,
                         });
-                        prior_mutating_blocked = true;
                         continue;
                     }
 
-                    // Approved: transition back to ExecutingTools
-                    self.set_state(&session.id, AgentState::ExecutingTools, auto_turn + 1, None)
+                    // Interactive Antigravity-style user question card
+                    if let ToolKind::AskUser { title, questions } = &call.kind {
+                        let card_title = title
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "Question from Agent".to_string());
+                        self.set_state(
+                            &session.id,
+                            AgentState::AwaitingApproval,
+                            auto_turn + 1,
+                            Some(card_title.clone()),
+                        )
                         .await;
+
+                        let (tx, rx) = oneshot::channel();
+                        let pending_q = PendingQuestion {
+                            call_id: call.call_id.clone(),
+                            session_id: session.id.clone(),
+                            title: card_title,
+                            questions: questions.clone(),
+                        };
+                        {
+                            let mut rt = self.runtime.lock().await;
+                            rt.pending_questions.insert(
+                                call.call_id.clone(),
+                                PendingQuestionEntry {
+                                    info: pending_q.clone(),
+                                    tx,
+                                },
+                            );
+                        }
+                        self.emit(ServerEvent::UserQuestionRequired {
+                            question: pending_q,
+                        });
+
+                        let submission = match rx.await {
+                            Ok(s) => s,
+                            Err(_) => QuestionAnswerSubmission {
+                                answers: HashMap::new(),
+                                skipped: true,
+                            },
+                        };
+
+                        let formatted_answers = if submission.skipped {
+                            "User skipped the question prompt — proceed with your best judgment."
+                                .to_string()
+                        } else if submission.answers.is_empty() {
+                            "User submitted without selecting options.".to_string()
+                        } else {
+                            let mut lines = Vec::new();
+                            for q in questions {
+                                if let Some(vals) = submission.answers.get(&q.id) {
+                                    let cleaned: Vec<&str> = vals
+                                        .iter()
+                                        .map(|v| v.trim())
+                                        .filter(|v| !v.is_empty())
+                                        .collect();
+                                    if !cleaned.is_empty() {
+                                        lines.push(format!(
+                                            "- {} ({}): {}",
+                                            q.prompt,
+                                            q.id,
+                                            cleaned.join(", ")
+                                        ));
+                                    }
+                                }
+                            }
+                            for (k, vals) in &submission.answers {
+                                if !questions.iter().any(|q| &q.id == k) {
+                                    let cleaned: Vec<&str> = vals
+                                        .iter()
+                                        .map(|v| v.trim())
+                                        .filter(|v| !v.is_empty())
+                                        .collect();
+                                    if !cleaned.is_empty() {
+                                        lines.push(format!("- {}: {}", k, cleaned.join(", ")));
+                                    }
+                                }
+                            }
+                            if lines.is_empty() {
+                                "User submitted without selecting options.".to_string()
+                            } else {
+                                format!("[USER_ANSWERS]\n{}", lines.join("\n"))
+                            }
+                        };
+
+                        let summary = if submission.skipped {
+                            "Question skipped by user".to_string()
+                        } else {
+                            "Answered by user".to_string()
+                        };
+                        let _ = self.store.update_tool_execution(
+                            &exec_rec.id,
+                            "succeeded",
+                            Some(&summary),
+                            Some(&formatted_answers),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        exec_rec.status = "succeeded".to_string();
+                        exec_rec.summary = Some(summary.clone());
+                        exec_rec.output = Some(formatted_answers.clone());
+                        exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+                        self.emit(ServerEvent::ToolCallFinished {
+                            execution: exec_rec,
+                        });
+                        results.push(ToolResultEnvelope {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.kind.name().to_string(),
+                            status: "succeeded".to_string(),
+                            exit_code: None,
+                            summary,
+                            output: formatted_answers,
+                            log_path: None,
+                        });
+                        self.set_state(
+                            &session.id,
+                            AgentState::ExecutingTools,
+                            auto_turn + 1,
+                            None,
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    // Hybrid danger confirmation gate
+                    if let SafetyDecision::RequireApproval { reasons } = safety {
+                        self.set_state(
+                            &session.id,
+                            AgentState::AwaitingApproval,
+                            auto_turn + 1,
+                            Some(format!("Awaiting approval for {}", call.kind.name())),
+                        )
+                        .await;
+
+                        let (tx, rx) = oneshot::channel();
+                        let approval = PendingApproval {
+                            call_id: call.call_id.clone(),
+                            session_id: session.id.clone(),
+                            tool_name: call.kind.name().to_string(),
+                            args_json: call.raw_json.clone(),
+                            reasons: reasons.clone(),
+                        };
+                        {
+                            let mut rt = self.runtime.lock().await;
+                            rt.pending_approvals.insert(
+                                call.call_id.clone(),
+                                PendingEntry {
+                                    info: approval.clone(),
+                                    tx,
+                                },
+                            );
+                        }
+                        self.emit(ServerEvent::ConfirmationRequired { approval });
+
+                        let decision = match rx.await {
+                            Ok(d) => d,
+                            Err(_) => ApprovalDecision {
+                                approved: false,
+                                note: Some("Approval channel cancelled".to_string()),
+                            },
+                        };
+
+                        if !decision.approved {
+                            let note_str = decision
+                                .note
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| format!(" User note: {s}"))
+                                .unwrap_or_default();
+                            let deny_out = format!(
+                                "User denied execution of {}.{}",
+                                call.kind.name(),
+                                note_str
+                            );
+                            let _ = self.store.update_tool_execution(
+                                &exec_rec.id,
+                                "denied",
+                                Some("Denied by user"),
+                                Some(&deny_out),
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                            exec_rec.status = "denied".to_string();
+                            exec_rec.summary = Some("Denied by user".to_string());
+                            exec_rec.output = Some(deny_out.clone());
+                            exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+                            self.emit(ServerEvent::ToolCallFinished {
+                                execution: exec_rec,
+                            });
+                            results.push(ToolResultEnvelope {
+                                call_id: call.call_id.clone(),
+                                tool_name: call.kind.name().to_string(),
+                                status: "denied".to_string(),
+                                exit_code: None,
+                                summary: "Denied by user".to_string(),
+                                output: deny_out,
+                                log_path: None,
+                            });
+                            prior_mutating_blocked = true;
+                            continue;
+                        }
+
+                        // Approved: transition back to ExecutingTools
+                        self.set_state(
+                            &session.id,
+                            AgentState::ExecutingTools,
+                            auto_turn + 1,
+                            None,
+                        )
+                        .await;
+                        let _ = self.store.update_tool_execution(
+                            &exec_rec.id,
+                            "running",
+                            Some("Approved by user"),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+
+                    // Execute local tool with live output streaming
+                    let ev_this = self.clone();
+                    let ev_sid = session.id.clone();
+                    let ev_cid = call.call_id.clone();
+                    let outcome = self
+                        .executor
+                        .execute(
+                            &session.id,
+                            &workspace_root,
+                            call,
+                            move |chunk| {
+                                ev_this.emit(ServerEvent::ToolOutputChunk {
+                                    session_id: ev_sid.clone(),
+                                    call_id: ev_cid.clone(),
+                                    chunk,
+                                });
+                            },
+                            cancel_rx.clone(),
+                        )
+                        .await;
+
                     let _ = self.store.update_tool_execution(
                         &exec_rec.id,
-                        "running",
-                        Some("Approved by user"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
+                        &outcome.status,
+                        Some(&outcome.summary),
+                        Some(&outcome.output),
+                        outcome.log_path.as_deref(),
+                        outcome.diff.as_deref(),
+                        outcome.snapshot_id.as_deref(),
+                        outcome.exit_code,
                     );
-                }
+                    exec_rec.status = outcome.status.clone();
+                    exec_rec.summary = Some(outcome.summary.clone());
+                    exec_rec.output = Some(outcome.output.clone());
+                    exec_rec.log_path = outcome.log_path.clone();
+                    exec_rec.diff = outcome.diff.clone();
+                    exec_rec.snapshot_id = outcome.snapshot_id.clone();
+                    exec_rec.exit_code = outcome.exit_code;
+                    exec_rec.finished_at = Some(Utc::now().to_rfc3339());
 
-                // Execute local tool with live output streaming
-                let ev_this = self.clone();
-                let ev_sid = session.id.clone();
-                let ev_cid = call.call_id.clone();
-                let outcome = self
-                    .executor
-                    .execute(
-                        &session.id,
-                        &workspace_root,
-                        call,
-                        move |chunk| {
-                            ev_this.emit(ServerEvent::ToolOutputChunk {
-                                session_id: ev_sid.clone(),
-                                call_id: ev_cid.clone(),
-                                chunk,
-                            });
-                        },
-                        cancel_rx.clone(),
-                    )
-                    .await;
-
-                let _ = self.store.update_tool_execution(
-                    &exec_rec.id,
-                    &outcome.status,
-                    Some(&outcome.summary),
-                    Some(&outcome.output),
-                    outcome.log_path.as_deref(),
-                    outcome.diff.as_deref(),
-                    outcome.snapshot_id.as_deref(),
-                    outcome.exit_code,
-                );
-                exec_rec.status = outcome.status.clone();
-                exec_rec.summary = Some(outcome.summary.clone());
-                exec_rec.output = Some(outcome.output.clone());
-                exec_rec.log_path = outcome.log_path.clone();
-                exec_rec.diff = outcome.diff.clone();
-                exec_rec.snapshot_id = outcome.snapshot_id.clone();
-                exec_rec.exit_code = outcome.exit_code;
-                exec_rec.finished_at = Some(Utc::now().to_rfc3339());
-
-                self.emit(ServerEvent::ToolCallFinished {
-                    execution: exec_rec,
-                });
-
-                if let Some(ref snap_id) = outcome.snapshot_id
-                    && let Ok(Some(snap)) = self.store.get_snapshot(snap_id)
-                {
-                    self.emit(ServerEvent::FileDiff {
-                        session_id: session.id.clone(),
-                        call_id: call.call_id.clone(),
-                        snapshot: snap,
+                    self.emit(ServerEvent::ToolCallFinished {
+                        execution: exec_rec,
                     });
-                }
 
-                if let Some(artifact) = outcome.delivered_artifact {
-                    self.emit(ServerEvent::DeliveredFile {
-                        session_id: session.id.clone(),
-                        call_id: call.call_id.clone(),
-                        artifact,
-                    });
-                }
+                    if let Some(ref snap_id) = outcome.snapshot_id
+                        && let Ok(Some(snap)) = self.store.get_snapshot(snap_id)
+                    {
+                        self.emit(ServerEvent::FileDiff {
+                            session_id: session.id.clone(),
+                            call_id: call.call_id.clone(),
+                            snapshot: snap,
+                        });
+                    }
 
-                if let Some(attach_path) = outcome.attach_path {
-                    attached_display_names.push(normalize_display_path(&attach_path));
-                    next_attachments.push(attach_path);
-                }
+                    if let Some(artifact) = outcome.delivered_artifact {
+                        self.emit(ServerEvent::DeliveredFile {
+                            session_id: session.id.clone(),
+                            call_id: call.call_id.clone(),
+                            artifact,
+                        });
+                    }
 
-                if outcome.status == "failed" {
-                    let sig = format!("{}:{}", call.kind.name(), call.raw_json);
-                    match &mut consecutive_same_error {
-                        Some((prev_sig, count)) if *prev_sig == sig => {
-                            *count += 1;
-                            if *count >= 3 {
-                                repeated_error_paused = true;
+                    if let Some(attach_path) = outcome.attach_path {
+                        attached_display_names.push(normalize_display_path(&attach_path));
+                        next_attachments.push(attach_path);
+                    }
+
+                    if outcome.status == "failed" {
+                        let sig = format!("{}:{}", call.kind.name(), call.raw_json);
+                        match &mut consecutive_same_error {
+                            Some((prev_sig, count)) if *prev_sig == sig => {
+                                *count += 1;
+                                if *count >= 3 {
+                                    repeated_error_paused = true;
+                                }
+                            }
+                            _ => {
+                                consecutive_same_error = Some((sig, 1));
                             }
                         }
-                        _ => {
-                            consecutive_same_error = Some((sig, 1));
+                        if call.kind.is_mutating() {
+                            prior_mutating_blocked = true;
                         }
+                    } else {
+                        consecutive_same_error = None;
                     }
-                    if call.kind.is_mutating() {
-                        prior_mutating_blocked = true;
-                    }
-                } else {
-                    consecutive_same_error = None;
-                }
 
-                results.push(ToolResultEnvelope {
-                    call_id: call.call_id.clone(),
-                    tool_name: call.kind.name().to_string(),
-                    status: outcome.status,
-                    exit_code: outcome.exit_code,
-                    summary: outcome.summary,
-                    output: outcome.output,
-                    log_path: outcome.log_path,
-                });
+                    results.push(ToolResultEnvelope {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.kind.name().to_string(),
+                        status: outcome.status,
+                        exit_code: outcome.exit_code,
+                        summary: outcome.summary,
+                        output: outcome.output,
+                        log_path: outcome.log_path,
+                    });
+                }
             }
 
             if *cancel_rx.borrow() {

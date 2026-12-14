@@ -172,13 +172,26 @@
               <span id="files-changed-del" class="stat-del mono">-0</span>
               <span class="chevron-right" aria-hidden="true">&#x203A;</span>
             </button>
-            <button type="button" id="review-btn" class="review-pill-btn">
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M3.5 2.5h6l3 3v8h-9v-11Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
-                <path d="M9.5 2.5v3h3" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
-              </svg>
-              <span>Review</span>
-            </button>
+            <div class="files-changed-actions">
+              <button type="button" id="undo-all-bar-btn" class="review-pill-btn" title="Revert all file changes in reverse order">
+                <span>Undo All</span>
+              </button>
+              <button type="button" id="review-btn" class="review-pill-btn">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M3.5 2.5h6l3 3v8h-9v-11Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                  <path d="M9.5 2.5v3h3" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                </svg>
+                <span>Review</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="message-queue-bar" class="message-queue-bar hidden">
+            <div class="message-queue-head">
+              <span id="message-queue-count" class="mono">0 queued</span>
+              <button type="button" id="clear-queue-btn" class="flat-btn flat-btn-xs">Clear</button>
+            </div>
+            <div id="message-queue-list" class="message-queue-list"></div>
           </div>
 
           <form id="composer-form" class="composer-card">
@@ -253,6 +266,8 @@
                   <select id="safety-mode-select" class="toolbar-select" aria-label="Safety mode">
                     <option value="full_auto_danger_guard">Auto</option>
                     <option value="safe_auto">Safe</option>
+                    <option value="turbo">Turbo</option>
+                    <option value="dangerous">Dangerous</option>
                   </select>
                 </label>
 

@@ -7,6 +7,8 @@ const state = {
   snapshots: [],
   artifacts: [],
   pendingApprovals: new Map(),
+  pendingQuestions: new Map(),
+  queuedMessages: [],
   stagedUploads: [],
   browser: null,
   agent: null,
@@ -88,7 +90,12 @@ const els = {
   filesChangedCount: document.getElementById("files-changed-count"),
   filesChangedAdd: document.getElementById("files-changed-add"),
   filesChangedDel: document.getElementById("files-changed-del"),
+  undoAllBarBtn: document.getElementById("undo-all-bar-btn"),
   reviewBtn: document.getElementById("review-btn"),
+  messageQueueBar: document.getElementById("message-queue-bar"),
+  messageQueueCount: document.getElementById("message-queue-count"),
+  messageQueueList: document.getElementById("message-queue-list"),
+  clearQueueBtn: document.getElementById("clear-queue-btn"),
   composerForm: document.getElementById("composer-form"),
   dropOverlay: document.getElementById("drop-overlay"),
   attachmentChips: document.getElementById("attachment-chips"),
@@ -501,9 +508,11 @@ function renderTopAndComposerChrome() {
     };
     els.agentGroupLabel.textContent = groupLabels[st] || "Idle";
 
-    // Swap circular Send vs Stop button inside composer (Antigravity style)
+    // Show Stop alongside Queue-enabled Send button while active
     els.stopAgentBtn.classList.toggle("hidden", !isActive);
-    els.sendBtn.classList.toggle("hidden", isActive);
+    els.sendBtn.classList.remove("hidden");
+    els.sendBtn.title = isActive ? "Queue message (runs next)" : "Send prompt (Enter)";
+    els.sendBtn.classList.toggle("queue-mode", isActive);
   }
 
   if (state.browser) {
@@ -642,7 +651,7 @@ function renderTimeline() {
   }
   items.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
 
-  if (items.length === 0 && state.pendingApprovals.size === 0) {
+  if (items.length === 0 && state.pendingApprovals.size === 0 && state.pendingQuestions.size === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     const iconWrap = document.createElement("div");
@@ -670,6 +679,10 @@ function renderTimeline() {
 
   for (const approval of state.pendingApprovals.values()) {
     col.appendChild(buildApprovalCardEl(approval));
+  }
+
+  for (const question of state.pendingQuestions.values()) {
+    col.appendChild(buildQuestionCardEl(question));
   }
 
   els.chatStream.appendChild(col);
@@ -857,6 +870,140 @@ function summarizeArgs(toolName, argsJson) {
     if (a.pattern) return `/${a.pattern}/`;
   } catch {}
   return "";
+}
+
+function buildQuestionCardEl(question) {
+  const card = document.createElement("section");
+  card.className = "approval-card question-card";
+  card.setAttribute("aria-label", question.title || "Question from Agent");
+
+  const header = document.createElement("div");
+  header.className = "approval-header question-header";
+  header.textContent = question.title || "Question from Agent";
+  card.appendChild(header);
+
+  const items = Array.isArray(question.questions) ? question.questions : [];
+  const selectedMap = new Map();
+  const customMap = new Map();
+
+  for (const q of items) {
+    const group = document.createElement("div");
+    group.className = "question-group";
+
+    const promptEl = document.createElement("div");
+    promptEl.className = "question-prompt";
+    promptEl.textContent = q.prompt || q.id;
+    group.appendChild(promptEl);
+
+    const qType = String(q.question_type || q.type || "single_select").toLowerCase();
+    const isMulti = qType === "multi_select";
+    selectedMap.set(q.id, new Set());
+
+    if (qType !== "text" && Array.isArray(q.options) && q.options.length > 0) {
+      const optsWrap = document.createElement("div");
+      optsWrap.className = "question-options";
+
+      for (const opt of q.options) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "question-opt-btn";
+
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "question-opt-label";
+        labelSpan.textContent = opt.label;
+        btn.appendChild(labelSpan);
+
+        if (opt.description) {
+          const descSpan = document.createElement("span");
+          descSpan.className = "question-opt-desc";
+          descSpan.textContent = opt.description;
+          btn.appendChild(descSpan);
+        }
+
+        btn.addEventListener("click", () => {
+          const set = selectedMap.get(q.id);
+          if (isMulti) {
+            if (set.has(opt.label)) {
+              set.delete(opt.label);
+              btn.classList.remove("selected");
+            } else {
+              set.add(opt.label);
+              btn.classList.add("selected");
+            }
+          } else {
+            set.clear();
+            for (const sibling of optsWrap.querySelectorAll(".question-opt-btn")) {
+              sibling.classList.remove("selected");
+            }
+            set.add(opt.label);
+            btn.classList.add("selected");
+          }
+        });
+
+        optsWrap.appendChild(btn);
+      }
+      group.appendChild(optsWrap);
+    }
+
+    if (qType === "text" || q.allow_custom !== false) {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "text-input question-custom-input";
+      input.placeholder = qType === "text" ? "Type your answer…" : "Or type a custom answer…";
+      input.addEventListener("input", () => {
+        customMap.set(q.id, input.value);
+      });
+      group.appendChild(input);
+    }
+
+    card.appendChild(group);
+  }
+
+  const controls = document.createElement("div");
+  controls.className = "approval-controls";
+
+  const skipBtn = document.createElement("button");
+  skipBtn.type = "button";
+  skipBtn.className = "flat-btn";
+  skipBtn.textContent = "Skip / Let AI Decide";
+
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "flat-btn flat-btn-primary";
+  submitBtn.textContent = "Submit Answers";
+
+  const sendAnswers = async (skipped) => {
+    skipBtn.disabled = true;
+    submitBtn.disabled = true;
+    const answers = {};
+    if (!skipped) {
+      for (const q of items) {
+        const vals = Array.from(selectedMap.get(q.id) || []);
+        const custom = String(customMap.get(q.id) || "").trim();
+        if (custom) vals.push(custom);
+        answers[q.id] = vals;
+      }
+    }
+    try {
+      await api(`/api/agent/answer/${encodeURIComponent(question.call_id)}`, {
+        method: "POST",
+        body: JSON.stringify({ answers, skipped }),
+      });
+      state.pendingQuestions.delete(question.call_id);
+      renderTimeline();
+    } catch (err) {
+      alert(err.message);
+      skipBtn.disabled = false;
+      submitBtn.disabled = false;
+    }
+  };
+
+  skipBtn.addEventListener("click", () => sendAnswers(true));
+  submitBtn.addEventListener("click", () => sendAnswers(false));
+
+  controls.append(skipBtn, submitBtn);
+  card.appendChild(controls);
+  return card;
 }
 
 function buildApprovalCardEl(approval) {
@@ -1227,6 +1374,16 @@ function handleServerEvent(ev) {
       state.pendingApprovals.delete(ev.call_id);
       renderTimeline();
       break;
+    case "user_question_required":
+      if (ev.question && ev.question.session_id === state.activeSessionId) {
+        state.pendingQuestions.set(ev.question.call_id, ev.question);
+        renderTimeline();
+      }
+      break;
+    case "user_question_resolved":
+      state.pendingQuestions.delete(ev.call_id);
+      renderTimeline();
+      break;
     case "tool_call_finished":
       if (ev.execution.session_id === state.activeSessionId) {
         state.toolExecutions.set(ev.execution.id, ev.execution);
@@ -1307,6 +1464,9 @@ async function loadFullState() {
   state.instructions = data.instructions || null;
   state.pendingApprovals = new Map(
     ((data.agent && data.agent.pending_approvals) || []).map((p) => [p.call_id, p])
+  );
+  state.pendingQuestions = new Map(
+    ((data.agent && data.agent.pending_questions) || []).map((q) => [q.call_id, q])
   );
 
   hideLiveThoughtCard();

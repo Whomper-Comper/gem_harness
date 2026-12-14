@@ -167,6 +167,11 @@ pub fn evaluate_safety_with_policy(
     mode: SafetyMode,
     allow_self_edit: bool,
 ) -> SafetyDecision {
+    if mode == SafetyMode::Dangerous {
+        return SafetyDecision::Allow;
+    }
+
+    let allow_outside_workspace = mode == SafetyMode::Turbo;
     let mut reasons: Vec<String> = Vec::new();
 
     if call.dangerous {
@@ -180,7 +185,7 @@ pub fn evaluate_safety_with_policy(
     match &call.kind {
         ToolKind::RunCommand { command, cwd, .. } => {
             if let Ok((resolved_cwd, inside)) = resolve_workspace_path(workspace_root, cwd) {
-                if !inside {
+                if !inside && !allow_outside_workspace {
                     reasons.push(format!(
                         "Command working directory is outside workspace: {}",
                         resolved_cwd.display()
@@ -210,7 +215,7 @@ pub fn evaluate_safety_with_policy(
         ToolKind::WriteFile { path, .. } | ToolKind::EditFile { path, .. } => {
             match resolve_workspace_path(workspace_root, path) {
                 Ok((resolved, inside)) => {
-                    if !inside {
+                    if !inside && !allow_outside_workspace {
                         reasons.push(format!(
                             "File write target escapes workspace root: {}",
                             resolved.display()
@@ -233,7 +238,8 @@ pub fn evaluate_safety_with_policy(
         | ToolKind::SearchFiles { path, .. }
         | ToolKind::AttachFile { path }
         | ToolKind::SendFile { path, .. } => {
-            if let Ok((resolved, inside)) = resolve_workspace_path(workspace_root, path)
+            if !allow_outside_workspace
+                && let Ok((resolved, inside)) = resolve_workspace_path(workspace_root, path)
                 && !inside
             {
                 reasons.push(format!(
@@ -242,6 +248,7 @@ pub fn evaluate_safety_with_policy(
                 ));
             }
         }
+        ToolKind::RequestContinue { .. } | ToolKind::AskUser { .. } => {}
     }
 
     if reasons.is_empty() {
