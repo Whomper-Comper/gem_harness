@@ -1946,6 +1946,23 @@ async function tryHandleSlashCommand(rawPrompt) {
     case "/new":
       els.newSessionBtn.click();
       return true;
+    case "/export": {
+      if (!state.activeSessionId) return true;
+      const fmt = arg.toLowerCase() === "json" ? "json" : "md";
+      window.open(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/export?format=${fmt}`, "_blank");
+      showToast(`Exported session as ${fmt.toUpperCase()}.`, "success");
+      return true;
+    }
+    case "/handoff": {
+      if (!state.activeSessionId) return true;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/export?format=md`, { credentials: "same-origin" });
+      if (res.ok) {
+        const md = await res.text();
+        await navigator.clipboard?.writeText(md).catch(() => {});
+        showToast("Copied session handoff Markdown to clipboard.", "success");
+      }
+      return true;
+    }
     default:
       return false;
   }

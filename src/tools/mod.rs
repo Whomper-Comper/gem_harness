@@ -1,3 +1,4 @@
+pub mod auto_attach;
 pub mod safety;
 
 use crate::config::{normalize_display_path, strip_verbatim_prefix};

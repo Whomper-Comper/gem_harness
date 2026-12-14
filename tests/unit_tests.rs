@@ -660,3 +660,40 @@ async fn build1_safety_hardening_and_new_tools_work() {
     assert!(outline_res.output.contains("pub fn alpha"));
     assert!(outline_res.output.contains("pub fn beta"));
 }
+
+#[test]
+fn build3_auto_attach_and_fts5_search_work() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("hello.rs"), "pub fn hi() {}\n").unwrap();
+    std::fs::write(ws.join("dup.rs"), "pub fn hi() {}\n").unwrap();
+
+    let mut seen = std::collections::HashSet::new();
+    let attached = gemini_harness::tools::auto_attach::resolve_auto_attachments(
+        &ws,
+        "Please inspect @hello.rs and @dup.rs and @../outside.txt",
+        &mut seen,
+        1024 * 1024,
+    );
+    // dup.rs has identical SHA-256 to hello.rs so it is deduplicated; outside.txt is rejected
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].rel_path, "hello.rs");
+
+    let store = Store::open(&tmp.path().join("fts.db")).unwrap();
+    let sess = store.create_session("fts", &ws.to_string_lossy()).unwrap();
+    store
+        .add_message(
+            &sess.id,
+            "user",
+            "Investigate quantum_flux_capacitor failure",
+            false,
+            None,
+        )
+        .unwrap();
+    let hits = store
+        .search_messages("quantum_flux_capacitor", Some(&sess.id), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, sess.id);
+}

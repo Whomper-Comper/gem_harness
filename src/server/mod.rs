@@ -50,6 +50,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/switch", post(switch_session))
         .route("/api/sessions/{id}/workspace", post(update_workspace))
+        .route("/api/sessions/{id}/export", get(export_session_api))
+        .route("/api/search", get(search_messages_api))
+        .route("/api/files/list", get(list_workspace_files_api))
         .route("/api/workspaces", get(list_workspaces_api))
         .route("/api/workspaces/create", post(create_workspace_api))
         .route("/api/workspaces/self-edit", post(set_self_edit_api))
@@ -1594,4 +1597,135 @@ async fn save_instructions_api(
         "bundle": bundle,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn search_messages_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.store.search_messages(
+        &query.q,
+        query.session_id.as_deref(),
+        query.limit.unwrap_or(25),
+    ) {
+        Ok(hits) => {
+            let items: Vec<serde_json::Value> = hits
+                .into_iter()
+                .map(|(session_id, message_id, role, snippet)| {
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "message_id": message_id,
+                        "role": role,
+                        "snippet": snippet,
+                    })
+                })
+                .collect();
+            axum::Json(serde_json::json!({ "results": items })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, format!("Search error: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+async fn export_session_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let Ok(Some(session)) = state.store.get_session(&id) else {
+        return err_json(StatusCode::NOT_FOUND, "Session not found");
+    };
+    let messages = state.store.list_messages(&id, true).unwrap_or_default();
+    let fmt = query
+        .format
+        .unwrap_or_else(|| "md".to_string())
+        .to_ascii_lowercase();
+    if fmt == "json" {
+        return axum::Json(serde_json::json!({
+            "session": session,
+            "messages": messages,
+        }))
+        .into_response();
+    }
+    let mut md = format!(
+        "# {}\n\n- Session ID: `{}`\n- Workspace: `{}`\n\n---\n\n",
+        session.title, session.id, session.workspace_root
+    );
+    for m in messages {
+        if m.internal {
+            continue;
+        }
+        md.push_str(&format!(
+            "## {} ({})\n\n{}\n\n",
+            m.role, m.created_at, m.content
+        ));
+    }
+    ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response()
+}
+
+#[derive(Deserialize)]
+struct FileListQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_workspace_files_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FileListQuery>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let (_, ws) = active_session_workspace_path(&state).await;
+    let needle = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let limit = query.limit.unwrap_or(40).clamp(1, 200);
+    let ws_clone = ws.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let walker = ignore::WalkBuilder::new(&ws_clone)
+            .hidden(false)
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                !matches!(name.as_ref(), ".git" | "target" | "node_modules")
+            })
+            .build();
+        for entry in walker.flatten() {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&ws_clone) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if needle.is_empty() || rel_str.to_ascii_lowercase().contains(&needle) {
+                    out.push(rel_str);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    axum::Json(serde_json::json!({ "files": files })).into_response()
 }

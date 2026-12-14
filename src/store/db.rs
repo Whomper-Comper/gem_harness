@@ -278,6 +278,25 @@ impl Store {
         add_column_if_missing(&conn, "sessions", "model_name", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "reasoning_level", "TEXT")?;
         add_column_if_missing(&conn, "messages", "thoughts", "TEXT")?;
+
+        // Build 3: FTS5 full-text index over messages
+        conn.execute_batch(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                content,
+                session_id UNINDEXED,
+                message_id UNINDEXED,
+                role UNINDEXED
+            );
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(content, session_id, message_id, role)
+                VALUES (new.content, new.session_id, new.id, new.role);
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                DELETE FROM messages_fts WHERE message_id = old.id;
+            END;
+            "#,
+        )?;
         Ok(())
     }
 
@@ -1036,6 +1055,51 @@ impl Store {
             tiers,
             session: session_stats,
         })
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let lim = limit.clamp(1, 100) as i64;
+        let mut out = Vec::new();
+        if let Some(sid) = session_id {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, message_id, role, snippet(messages_fts, 0, '[', ']', '...', 18)
+                 FROM messages_fts
+                 WHERE messages_fts MATCH ?1 AND session_id = ?2
+                 ORDER BY bm25(messages_fts)
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![q, sid, lim], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, message_id, role, snippet(messages_fts, 0, '[', ']', '...', 18)
+                 FROM messages_fts
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY bm25(messages_fts)
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![q, lim], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 }
 

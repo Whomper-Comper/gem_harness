@@ -597,9 +597,10 @@ impl AgentOrchestrator {
             }
         }
 
-        // Resolve user uploaded attachments
+        // Resolve user uploaded attachments + @file auto-attachments (SHA-256 deduped)
         let mut outbound_attachments: Vec<PathBuf> = Vec::new();
         let mut attachment_metas: Vec<AttachmentMeta> = Vec::new();
+        let mut seen_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
         for aid in &attachment_ids {
             if let Ok(Some(art)) = self.store.get_artifact(aid) {
                 let p = PathBuf::from(&art.stored_path);
@@ -613,6 +614,20 @@ impl AgentOrchestrator {
                     });
                 }
             }
+        }
+        for auto in crate::tools::auto_attach::resolve_auto_attachments(
+            &workspace_root,
+            &prompt,
+            &mut seen_hashes,
+            2 * 1024 * 1024,
+        ) {
+            outbound_attachments.push(auto.abs_path);
+            attachment_metas.push(AttachmentMeta {
+                id: format!("auto-{}", &auto.sha256[..12]),
+                name: auto.rel_path,
+                size_bytes: auto.size_bytes as i64,
+                mime_type: "text/plain".to_string(),
+            });
         }
         let attachments_json = if attachment_metas.is_empty() {
             None
