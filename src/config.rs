@@ -33,6 +33,9 @@ pub struct HarnessConfig {
     pub max_auto_turns: usize,
     pub command_timeout_secs: u64,
     pub max_tool_result_bytes: usize,
+    pub prompt_upload_threshold_bytes: usize,
+    pub max_uploaded_tool_result_bytes: usize,
+    pub account: Option<String>,
     pub safety_mode: SafetyMode,
     pub open_app_window: bool,
     pub gemini_url: String,
@@ -57,6 +60,9 @@ impl Default for HarnessConfig {
             max_auto_turns: 25,
             command_timeout_secs: 120,
             max_tool_result_bytes: 14_000,
+            prompt_upload_threshold_bytes: 1_024,
+            max_uploaded_tool_result_bytes: 48_000,
+            account: None,
             safety_mode: SafetyMode::FullAutoDangerGuard,
             open_app_window: false,
             gemini_url: "https://gemini.google.com/app".to_string(),
@@ -80,6 +86,9 @@ struct PartialFileConfig {
     max_auto_turns: Option<usize>,
     command_timeout_secs: Option<u64>,
     max_tool_result_bytes: Option<usize>,
+    prompt_upload_threshold_bytes: Option<usize>,
+    max_uploaded_tool_result_bytes: Option<usize>,
+    account: Option<String>,
     safety_mode: Option<SafetyMode>,
     open_app_window: Option<bool>,
     gemini_url: Option<String>,
@@ -96,6 +105,7 @@ impl HarnessConfig {
         headless_override: Option<bool>,
         chrome_override: Option<PathBuf>,
         profile_override: Option<PathBuf>,
+        account_override: Option<String>,
         safety_mode_override: Option<SafetyMode>,
         open_app_window: bool,
         gemini_url_override: Option<String>,
@@ -147,6 +157,20 @@ impl HarnessConfig {
         }
         if let Some(profile) = profile_override {
             cfg.profile_dir = Some(profile);
+        }
+        if let Some(acc) = account_override {
+            let clean = sanitize_account_name(&acc);
+            if !clean.is_empty() {
+                cfg.account = Some(clean);
+            }
+        } else if cfg.account.is_none()
+            && cfg.profile_dir.is_none()
+            && let Ok(saved) = std::fs::read_to_string(cfg.active_account_file())
+        {
+            let clean = sanitize_account_name(&saved);
+            if !clean.is_empty() {
+                cfg.account = Some(clean);
+            }
         }
         if let Some(mode) = safety_mode_override {
             cfg.safety_mode = mode;
@@ -205,6 +229,15 @@ impl HarnessConfig {
         if let Some(v) = p.max_tool_result_bytes {
             self.max_tool_result_bytes = v;
         }
+        if let Some(v) = p.prompt_upload_threshold_bytes {
+            self.prompt_upload_threshold_bytes = v;
+        }
+        if let Some(v) = p.max_uploaded_tool_result_bytes {
+            self.max_uploaded_tool_result_bytes = v;
+        }
+        if let Some(v) = p.account {
+            self.account = Some(v);
+        }
         if let Some(v) = p.safety_mode {
             self.safety_mode = v;
         }
@@ -225,13 +258,8 @@ impl HarnessConfig {
         }
     }
 
-    /// Resolves a browser-binary-specific profile directory so Chrome and Edge
-    /// never share an App-Bound-Encrypted cookie store on Windows.
-    pub fn resolved_profile_dir(&self) -> PathBuf {
-        if let Some(ref custom) = self.profile_dir {
-            return custom.clone();
-        }
-        let browser_key = match self.chrome_path.as_ref() {
+    fn browser_profile_key(&self) -> String {
+        match self.chrome_path.as_ref() {
             Some(p) => {
                 let lower = p.to_string_lossy().to_ascii_lowercase();
                 if lower.contains("msedge") {
@@ -243,8 +271,76 @@ impl HarnessConfig {
                 }
             }
             None => "chrome-profile".to_string(),
-        };
-        self.data_dir.join("profiles").join(browser_key)
+        }
+    }
+
+    pub fn active_account_name(&self) -> String {
+        self.account
+            .as_deref()
+            .map(sanitize_account_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub fn profile_dir_for_account(&self, account: Option<&str>) -> PathBuf {
+        let browser_key = self.browser_profile_key();
+        let slug = account
+            .map(sanitize_account_name)
+            .filter(|s| !s.is_empty() && s != "default");
+        match slug {
+            Some(name) => self
+                .data_dir
+                .join("profiles")
+                .join("accounts")
+                .join(name)
+                .join(browser_key),
+            None => self.data_dir.join("profiles").join(browser_key),
+        }
+    }
+
+    /// Resolves a browser-binary-specific profile directory so Chrome and Edge
+    /// never share an App-Bound-Encrypted cookie store on Windows.
+    pub fn resolved_profile_dir(&self) -> PathBuf {
+        if let Some(ref custom) = self.profile_dir {
+            return custom.clone();
+        }
+        self.profile_dir_for_account(self.account.as_deref())
+    }
+
+    pub fn list_saved_accounts(&self) -> Vec<(String, PathBuf, bool)> {
+        let browser_key = self.browser_profile_key();
+        let mut accounts = Vec::new();
+        let default_dir = self.profile_dir_for_account(None);
+        let default_exists = default_dir.join("Default").exists() || default_dir.exists();
+        accounts.push(("default".to_string(), default_dir, default_exists));
+
+        let accounts_root = self.data_dir.join("profiles").join("accounts");
+        if let Ok(entries) = std::fs::read_dir(&accounts_root) {
+            let mut named: Vec<(String, PathBuf, bool)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let raw_name = e.file_name().to_string_lossy().into_owned();
+                    let name = sanitize_account_name(&raw_name);
+                    if name.is_empty() || name == "default" {
+                        return None;
+                    }
+                    let prof = p.join(&browser_key);
+                    let has_data = prof.join("Default").exists() || prof.exists();
+                    Some((name, prof, has_data))
+                })
+                .collect();
+            named.sort_by(|a, b| a.0.cmp(&b.0));
+            accounts.extend(named);
+        }
+        accounts
+    }
+
+    pub fn active_account_file(&self) -> PathBuf {
+        self.data_dir.join("active_account.txt")
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -263,12 +359,17 @@ impl HarnessConfig {
         self.data_dir.join("uploads")
     }
 
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.data_dir.join("tmp")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(self.resolved_profile_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
         std::fs::create_dir_all(self.artifacts_dir())?;
         std::fs::create_dir_all(self.uploads_dir())?;
+        std::fs::create_dir_all(self.tmp_dir())?;
         Ok(())
     }
 }
@@ -372,6 +473,26 @@ pub fn fnv1a_hex(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+pub fn sanitize_account_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else if c.is_whitespace() || c == '.' || c == '@' {
+                '-'
+            } else {
+                '\0'
+            }
+        })
+        .filter(|&c| c != '\0')
+        .take(40)
+        .collect();
+    cleaned.trim_matches('-').to_string()
 }
 
 pub fn normalize_display_path(path: &Path) -> String {

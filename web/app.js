@@ -11,6 +11,7 @@ const state = {
   queuedMessages: [],
   stagedUploads: [],
   browser: null,
+  accounts: [],
   agent: null,
   ws: null,
   activeTab: "diffs",
@@ -77,6 +78,7 @@ const els = {
   alertTitle: document.getElementById("alert-title"),
   alertMessage: document.getElementById("alert-message"),
   alertShowBrowserBtn: document.getElementById("alert-show-browser-btn"),
+  alertSwitchAccountBtn: document.getElementById("alert-switch-account-btn"),
   alertCheckBtn: document.getElementById("alert-check-btn"),
   chatStream: document.getElementById("chat-stream"),
   liveThoughtCard: document.getElementById("live-thought-card"),
@@ -118,6 +120,9 @@ const els = {
   newProjGit: document.getElementById("new-proj-git"),
   newProjAgents: document.getElementById("new-proj-agents"),
   createProjBtn: document.getElementById("create-proj-btn"),
+  accountPillsList: document.getElementById("account-pills-list"),
+  newAccountInput: document.getElementById("new-account-input"),
+  switchAccountBtn: document.getElementById("switch-account-btn"),
   workspaceError: document.getElementById("workspace-error"),
   workspaceCancelBtn: document.getElementById("workspace-cancel-btn"),
   rulesDialog: document.getElementById("rules-dialog"),
@@ -518,7 +523,11 @@ function renderTopAndComposerChrome() {
   if (state.browser) {
     const isVisible = !state.browser.headless;
     els.showBrowserToggle.checked = isVisible;
+    const acct = state.browser.account_name && state.browser.account_name !== "default"
+      ? state.browser.account_name
+      : "";
     const modeLabel = isVisible ? "Visible" : "Headless";
+    const baseLabel = acct ? `${modeLabel} · ${acct}` : modeLabel;
     els.navBrowserLabel.textContent = isVisible ? "Hide Browser" : "Show Browser";
 
     const statusObj = state.browser.status || { state: "stopped" };
@@ -526,16 +535,17 @@ function renderTopAndComposerChrome() {
 
     els.browserAlertBanner.classList.add("hidden");
     els.browserPillBtn.classList.remove("pill-blue");
+    els.browserPillBtn.title = `Account: ${state.browser.account_name || "default"} — click to toggle Show / Hide Chrome window`;
 
     let dotCls = "dot-muted";
-    let text = modeLabel;
+    let text = baseLabel;
 
     if (s === "ready") {
       dotCls = "dot-ready";
-      text = modeLabel;
+      text = baseLabel;
     } else if (s === "needs_login") {
       dotCls = "dot-warn";
-      text = "Sign In →";
+      text = acct ? `Sign In (${acct}) →` : "Sign In →";
       els.browserPillBtn.classList.add("pill-blue");
       els.alertTitle.textContent = "Google Sign-In Required";
       els.alertMessage.textContent = "Open the visible Chrome window to sign into gemini.google.com, then switch back to headless.";
@@ -1456,6 +1466,7 @@ async function loadFullState() {
   state.snapshots = data.snapshots || [];
   state.artifacts = data.artifacts || [];
   state.browser = data.browser;
+  state.accounts = data.accounts || [];
   state.agent = data.agent;
   state.workspaces = data.workspaces || [];
   state.workspaceMeta = data.workspace_meta || null;
@@ -1708,7 +1719,58 @@ function openSettingsDialog() {
   }
 
   renderRecentWorkspacesList(activePath);
+  renderAccountPills();
   els.workspaceDialog.showModal();
+  refreshAccountsList();
+}
+
+async function refreshAccountsList() {
+  try {
+    const data = await api("/api/browser/accounts");
+    state.accounts = data.accounts || [];
+    renderAccountPills();
+  } catch {}
+}
+
+function renderAccountPills() {
+  if (!els.accountPillsList) return;
+  els.accountPillsList.replaceChildren();
+  const activeAcct = (state.browser && state.browser.account_name) || "default";
+  const list = state.accounts && state.accounts.length > 0
+    ? state.accounts
+    : [{ name: activeAcct, active: true, initialized: true }];
+
+  for (const acct of list) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = acct.name === activeAcct;
+    btn.className = `account-pill ${isAct ? "active" : ""}`;
+    btn.textContent = acct.initialized ? acct.name : `${acct.name} (new)`;
+    btn.title = acct.profile_dir || acct.name;
+    btn.addEventListener("click", () => switchGoogleAccount(acct.name, false));
+    els.accountPillsList.appendChild(btn);
+  }
+}
+
+async function switchGoogleAccount(accountName, openSignin = false) {
+  const name = String(accountName || "").trim();
+  if (!name) return;
+  els.workspaceError.textContent = "";
+  els.browserStatusText.textContent = "Switching…";
+  try {
+    const res = await api("/api/browser/accounts/switch", {
+      method: "POST",
+      body: JSON.stringify({ account: name, open_signin: openSignin }),
+    });
+    if (res.snapshot) state.browser = res.snapshot;
+    if (res.accounts) state.accounts = res.accounts;
+    if (els.newAccountInput) els.newAccountInput.value = "";
+    renderAccountPills();
+    renderTopAndComposerChrome();
+  } catch (err) {
+    els.workspaceError.textContent = err.message;
+    renderTopAndComposerChrome();
+  }
 }
 
 function renderRecentWorkspacesList(activePath) {
@@ -2149,6 +2211,27 @@ els.showBrowserToggle.addEventListener("change", (e) => {
 
 els.alertShowBrowserBtn.addEventListener("click", () => {
   toggleBrowserVisibility(true);
+});
+
+els.alertSwitchAccountBtn?.addEventListener("click", () => {
+  openSettingsDialog();
+  els.newAccountInput?.focus();
+});
+
+els.switchAccountBtn?.addEventListener("click", () => {
+  const name = els.newAccountInput?.value.trim();
+  if (name) {
+    switchGoogleAccount(name, false);
+  } else {
+    els.newAccountInput?.focus();
+  }
+});
+
+els.newAccountInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    els.switchAccountBtn?.click();
+  }
 });
 
 els.alertCheckBtn.addEventListener("click", async () => {

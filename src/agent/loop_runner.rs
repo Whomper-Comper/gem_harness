@@ -17,8 +17,9 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot, watch};
 use uuid::Uuid;
 
@@ -51,6 +52,58 @@ pub struct RunSummary {
     pub final_prose: String,
 }
 
+struct TempPayloadGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPayloadGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for TempPayloadGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Removes stale `tmp/turn_*.md` payload files older than `max_age`.
+pub fn sweep_stale_tmp_payloads(data_dir: &Path, max_age: Duration) -> usize {
+    let tmp_dir = data_dir.join("tmp");
+    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !(name_str.starts_with("turn_") && name_str.ends_with(".md")) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if is_stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[derive(Clone)]
 pub struct AgentOrchestrator {
     store: Store,
@@ -59,6 +112,8 @@ pub struct AgentOrchestrator {
     events_tx: broadcast::Sender<ServerEvent>,
     max_auto_turns: usize,
     max_tool_result_bytes: usize,
+    prompt_upload_threshold_bytes: usize,
+    max_uploaded_tool_result_bytes: usize,
     max_instruction_chars: usize,
     data_dir: PathBuf,
     default_reasoning: String,
@@ -93,6 +148,8 @@ impl AgentOrchestrator {
             events_tx,
             max_auto_turns,
             max_tool_result_bytes,
+            prompt_upload_threshold_bytes: 1_024,
+            max_uploaded_tool_result_bytes: 48_000,
             max_instruction_chars: 24_000,
             data_dir: default_data_dir(),
             default_reasoning: "medium".to_string(),
@@ -123,6 +180,16 @@ impl AgentOrchestrator {
         self.allow_self_edit = Arc::new(RwLock::new(allow_self_edit));
         self.max_instruction_chars = max_instruction_chars;
         self.default_reasoning = default_reasoning;
+        self
+    }
+
+    pub fn with_upload_thresholds(
+        mut self,
+        prompt_upload_threshold_bytes: usize,
+        max_uploaded_tool_result_bytes: usize,
+    ) -> Self {
+        self.prompt_upload_threshold_bytes = prompt_upload_threshold_bytes;
+        self.max_uploaded_tool_result_bytes = max_uploaded_tool_result_bytes;
         self
     }
 
@@ -560,6 +627,7 @@ impl AgentOrchestrator {
         let mut final_prose = String::new();
         let mut consecutive_same_error: Option<(String, usize)> = None;
         let mut consecutive_parse_only_errors: usize = 0;
+        let mut pending_inline_fallback: Option<String> = None;
 
         loop {
             if *cancel_rx.borrow() {
@@ -585,18 +653,105 @@ impl AgentOrchestrator {
             self.set_state(&session.id, wait_state, auto_turn, None)
                 .await;
 
-            // Send prompt + attachments to Gemini via CDP
-            let prev_count = match self
-                .browser
-                .send_message(&outbound_text, &outbound_attachments)
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let snap = self.browser.snapshot().await;
-                    self.record_cooldown_if_rate_limited(&session, &snap);
-                    self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-                    return Err(e);
+            // Send prompt + attachments to Gemini via CDP.
+            // Large [TOOL_RESULTS] payloads are transported via an auto-deleting temp .md upload with inline fallback.
+            let prev_count = if let Some(inline_fallback) = pending_inline_fallback.take() {
+                let tmp_dir = self.data_dir.join("tmp");
+                let session_short: String = session
+                    .id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(8)
+                    .collect();
+                let short_id = if session_short.is_empty() {
+                    "sess".to_string()
+                } else {
+                    session_short
+                };
+                let file_name = format!("turn_{short_id}_{auto_turn}.md");
+                let temp_path = tmp_dir.join(&file_name);
+
+                let mut temp_guard = if std::fs::create_dir_all(&tmp_dir).is_ok()
+                    && std::fs::write(&temp_path, &outbound_text).is_ok()
+                {
+                    Some(TempPayloadGuard::new(temp_path.clone()))
+                } else {
+                    None
+                };
+
+                if temp_guard.is_some() {
+                    let mut upload_attachments = outbound_attachments.clone();
+                    upload_attachments.push(temp_path);
+                    let stub = format!(
+                        "[TOOL_RESULTS attached as {file_name} — read the attached .md file in full and continue with the next tool call or final answer.]"
+                    );
+                    let upload_res = self.browser.send_message(&stub, &upload_attachments).await;
+                    if let Some(mut guard) = temp_guard.take() {
+                        guard.cleanup();
+                    }
+                    match upload_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let snap = self.browser.snapshot().await;
+                            let is_auth_or_limit =
+                                matches!(
+                                    snap.status,
+                                    BrowserStatus::NeedsLogin | BrowserStatus::RateLimited(_)
+                                ) || e.to_string().contains("Google Sign-In required")
+                                    || e.to_string().contains("Gemini rate limit");
+                            if is_auth_or_limit {
+                                self.record_cooldown_if_rate_limited(&session, &snap);
+                                self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                                return Err(e);
+                            }
+                            tracing::warn!(
+                                "Temp .md tool-result upload failed ({e}); falling back to atomic paste"
+                            );
+                            outbound_text = inline_fallback;
+                            match self
+                                .browser
+                                .send_message(&outbound_text, &outbound_attachments)
+                                .await
+                            {
+                                Ok(c) => c,
+                                Err(fallback_err) => {
+                                    let snap = self.browser.snapshot().await;
+                                    self.record_cooldown_if_rate_limited(&session, &snap);
+                                    self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                                    return Err(fallback_err);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    outbound_text = inline_fallback;
+                    match self
+                        .browser
+                        .send_message(&outbound_text, &outbound_attachments)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let snap = self.browser.snapshot().await;
+                            self.record_cooldown_if_rate_limited(&session, &snap);
+                            self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                match self
+                    .browser
+                    .send_message(&outbound_text, &outbound_attachments)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let snap = self.browser.snapshot().await;
+                        self.record_cooldown_if_rate_limited(&session, &snap);
+                        self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                        return Err(e);
+                    }
                 }
             };
 
@@ -1337,13 +1492,31 @@ impl AgentOrchestrator {
 
             auto_turn += 1;
             let include_drift_reminder = auto_turn.is_multiple_of(8);
-            let auto_reply = format_tool_results(
+            let inline_reply = format_tool_results(
                 &results,
                 &parsed.parse_errors,
                 &attached_display_names,
                 self.max_tool_result_bytes,
                 include_drift_reminder,
             );
+
+            let auto_reply = if self.prompt_upload_threshold_bytes > 0
+                && inline_reply.len() > self.prompt_upload_threshold_bytes
+            {
+                let uploaded_reply = format_tool_results(
+                    &results,
+                    &parsed.parse_errors,
+                    &attached_display_names,
+                    self.max_uploaded_tool_result_bytes
+                        .max(self.max_tool_result_bytes),
+                    include_drift_reminder,
+                );
+                pending_inline_fallback = Some(inline_reply);
+                uploaded_reply
+            } else {
+                pending_inline_fallback = None;
+                inline_reply
+            };
 
             // Store raw auto-reply as internal so default UI stays clean
             let reply_msg =

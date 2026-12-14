@@ -365,6 +365,9 @@
       const loginEl = firstMatch(S.login_indicators, document, true);
       const stopEl = firstMatch(S.stop_button, document, true);
       const responses = queryAllFirst(S.model_response, document);
+      const userQueries = document.querySelectorAll(
+        "user-query, .user-query-container, [data-test-id='user-query']"
+      );
 
       let needsLogin =
         host.includes("accounts.google.com") ||
@@ -415,6 +418,7 @@
         rateLimitMessage,
         isStreaming: Boolean(stopEl),
         responseCount: responses.length,
+        userQueryCount: userQueries.length,
         activeModel: readActiveModelLabel(),
       };
     },
@@ -490,6 +494,32 @@
       return true;
     },
 
+    pasteTextAtomic(text) {
+      const el = firstMatch(S.composer, document, true);
+      if (!el) return false;
+      el.focus();
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        el.value = text;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        const evt = new ClipboardEvent("paste", {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(evt);
+        if ((el.innerText || el.textContent || "").trim().length > 0) {
+          return true;
+        }
+      } catch (_) {}
+      return this.insertTextFallback(text);
+    },
+
     async clickSend() {
       const deadline = Date.now() + 900;
       while (Date.now() < deadline) {
@@ -497,9 +527,9 @@
         if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
           btn.scrollIntoView({ block: "nearest" });
           btn.click();
-          return true;
+          return { clickedButton: true, usedFallback: false };
         }
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => setTimeout(r, 50));
       }
       const composer = firstMatch(S.composer, document, true);
       if (composer) {
@@ -507,9 +537,9 @@
         composer.dispatchEvent(
           new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true })
         );
-        return true;
+        return { clickedButton: false, usedFallback: true };
       }
-      return false;
+      return { clickedButton: false, usedFallback: false };
     },
 
     clickStop() {
@@ -521,11 +551,15 @@
       return false;
     },
 
+    hasDirectFileInput() {
+      return Boolean(firstMatch(S.file_input, document, false));
+    },
+
     async triggerUploadDialog() {
       const trigger = firstMatch(S.upload_trigger, document, true);
       if (trigger) {
         trigger.click();
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 120));
         const menuItem = firstMatch(S.upload_menu_item, document, true);
         if (menuItem) {
           menuItem.click();

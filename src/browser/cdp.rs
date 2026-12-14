@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -34,6 +34,7 @@ pub struct CdpClient {
     tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     events_tx: broadcast::Sender<CdpEvent>,
+    closed: Arc<AtomicBool>,
     io_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -59,9 +60,11 @@ impl CdpClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel::<CdpEvent>(256);
+        let closed = Arc::new(AtomicBool::new(false));
 
         let pending_reader = pending.clone();
         let events_reader = events_tx.clone();
+        let closed_reader = closed.clone();
 
         let io_handle = tokio::spawn(async move {
             let writer = tokio::spawn(async move {
@@ -108,6 +111,7 @@ impl CdpClient {
             }
 
             writer.abort();
+            closed_reader.store(true, Ordering::Release);
             let mut map = pending_reader.lock().await;
             for (_, waiter) in map.drain() {
                 let _ = waiter.send(Err(anyhow!("CDP WebSocket connection closed")));
@@ -119,8 +123,13 @@ impl CdpClient {
             tx,
             pending,
             events_tx,
+            closed,
             io_handle,
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.io_handle.is_finished()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {

@@ -1,9 +1,9 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use gemini_harness::agent::AgentOrchestrator;
+use gemini_harness::agent::{AgentOrchestrator, sweep_stale_tmp_payloads};
 use gemini_harness::browser::BrowserManager;
 use gemini_harness::browser::selectors::SelectorsConfig;
-use gemini_harness::config::{HarnessConfig, SafetyMode};
+use gemini_harness::config::{HarnessConfig, SafetyMode, sanitize_account_name};
 use gemini_harness::protocol::{ToolKind, parse_response};
 use gemini_harness::server::{AppState, build_router};
 use gemini_harness::store::Store;
@@ -528,4 +528,50 @@ fn self_repo_policy_blocks_mutations_unless_unlocked() {
     let d_cmd_unlocked =
         evaluate_safety_with_policy(cmd_call, &fake_repo, SafetyMode::FullAutoDangerGuard, true);
     assert!(!d_cmd_unlocked.requires_approval());
+}
+
+#[test]
+fn account_profiles_and_tmp_payload_sweep_work() {
+    assert_eq!(sanitize_account_name(" Work.Alt@1 "), "work-alt-1");
+    assert_eq!(sanitize_account_name("default"), "default");
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig {
+        data_dir: tmp.path().to_path_buf(),
+        chrome_path: Some(PathBuf::from(r"C:\Chrome\chrome.exe")),
+        ..HarnessConfig::default()
+    };
+
+    let def_dir = cfg.resolved_profile_dir();
+    assert_eq!(def_dir, tmp.path().join("profiles").join("chrome-profile"));
+
+    cfg.account = Some("work".to_string());
+    let work_dir = cfg.resolved_profile_dir();
+    assert_eq!(
+        work_dir,
+        tmp.path()
+            .join("profiles")
+            .join("accounts")
+            .join("work")
+            .join("chrome-profile")
+    );
+    std::fs::create_dir_all(work_dir.join("Default")).unwrap();
+
+    let accounts = cfg.list_saved_accounts();
+    assert!(accounts.iter().any(|(n, _, _)| n == "default"));
+    assert!(accounts.iter().any(|(n, _, init)| n == "work" && *init));
+
+    let tmp_dir = cfg.tmp_dir();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let turn_file = tmp_dir.join("turn_abc_1.md");
+    let keep_other = tmp_dir.join("notes.md");
+    std::fs::write(&turn_file, "payload").unwrap();
+    std::fs::write(&keep_other, "keep").unwrap();
+
+    // With max_age = 0s, turn_*.md is treated as stale after a brief tick while non-turn files stay
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let removed = sweep_stale_tmp_payloads(&cfg.data_dir, std::time::Duration::from_millis(5));
+    assert_eq!(removed, 1);
+    assert!(!turn_file.exists());
+    assert!(keep_other.exists());
 }

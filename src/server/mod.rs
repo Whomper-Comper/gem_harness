@@ -1,6 +1,6 @@
 use crate::agent::{AgentOrchestrator, ApprovalDecision, ServerEvent};
 use crate::browser::BrowserManager;
-use crate::config::{HarnessConfig, SafetyMode, normalize_display_path};
+use crate::config::{HarnessConfig, SafetyMode, normalize_display_path, sanitize_account_name};
 use crate::instructions::{
     load_instructions, primary_global_agents_path, primary_workspace_agents_path,
     save_instruction_file, starter_global_agents_md,
@@ -63,6 +63,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/toggle-headless", post(toggle_headless))
         .route("/api/browser/open-url", post(open_browser_url))
         .route("/api/browser/refresh-health", post(refresh_browser_health))
+        .route("/api/browser/accounts", get(list_browser_accounts))
+        .route("/api/browser/accounts/switch", post(switch_browser_account))
         .route("/api/agent/prompt", post(submit_prompt))
         .route("/api/agent/queue", get(list_queue).delete(clear_queue))
         .route("/api/agent/queue/{id}", delete(remove_queued_message))
@@ -381,6 +383,7 @@ async fn get_state(State(state): State<AppState>, headers: HeaderMap) -> Respons
         &state.config.data_dir,
         state.config.max_instruction_chars,
     );
+    let accounts = build_accounts_payload(&state.config, &browser.account_name);
 
     axum::Json(serde_json::json!({
         "sessions": sessions,
@@ -391,6 +394,7 @@ async fn get_state(State(state): State<AppState>, headers: HeaderMap) -> Respons
         "snapshots": snapshots,
         "artifacts": artifacts,
         "browser": browser,
+        "accounts": accounts,
         "agent": agent,
         "workspaces": workspaces,
         "workspace_meta": workspace_meta,
@@ -686,6 +690,116 @@ async fn refresh_browser_health(State(state): State<AppState>, headers: HeaderMa
                 snapshot: snap.clone(),
             });
             axum::Json(snap).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Serialize)]
+struct AccountItem {
+    name: String,
+    profile_dir: String,
+    initialized: bool,
+    active: bool,
+}
+
+fn build_accounts_payload(config: &HarnessConfig, active_name: &str) -> Vec<AccountItem> {
+    let mut items: Vec<AccountItem> = config
+        .list_saved_accounts()
+        .into_iter()
+        .map(|(name, path, initialized)| AccountItem {
+            active: name == active_name,
+            name,
+            profile_dir: normalize_display_path(&path),
+            initialized,
+        })
+        .collect();
+    if !items.iter().any(|a| a.name == active_name) {
+        let p = config.profile_dir_for_account(Some(active_name));
+        items.push(AccountItem {
+            name: active_name.to_string(),
+            profile_dir: normalize_display_path(&p),
+            initialized: p.join("Default").exists(),
+            active: true,
+        });
+    }
+    items
+}
+
+async fn list_browser_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let snap = state.browser.snapshot().await;
+    let accounts = build_accounts_payload(&state.config, &snap.account_name);
+    axum::Json(serde_json::json!({
+        "active_account": snap.account_name,
+        "accounts": accounts,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SwitchAccountReq {
+    account: String,
+    headless: Option<bool>,
+    open_signin: Option<bool>,
+}
+
+async fn switch_browser_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SwitchAccountReq>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let clean = sanitize_account_name(&body.account);
+    if clean.is_empty() {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Account name must contain letters or numbers",
+        );
+    }
+
+    let profile_dir = state.config.profile_dir_for_account(Some(&clean));
+    let has_saved_profile = profile_dir.join("Default").exists();
+    let cur = state.browser.snapshot().await;
+    let target_headless = body.headless.unwrap_or_else(|| {
+        if body.open_signin.unwrap_or(false) || !has_saved_profile {
+            false
+        } else {
+            cur.headless
+        }
+    });
+
+    let target_url = if body.open_signin.unwrap_or(false) {
+        Some(format!(
+            "https://accounts.google.com/AccountChooser?continue={}",
+            state.config.gemini_url
+        ))
+    } else {
+        Some(state.config.gemini_url.clone())
+    };
+
+    let _ = std::fs::write(state.config.active_account_file(), &clean);
+
+    match state
+        .browser
+        .switch_account(clean.clone(), profile_dir, target_headless, target_url)
+        .await
+    {
+        Ok(snap) => {
+            state.orchestrator.emit(ServerEvent::BrowserStateChanged {
+                snapshot: snap.clone(),
+            });
+            let accounts = build_accounts_payload(&state.config, &snap.account_name);
+            axum::Json(serde_json::json!({
+                "snapshot": snap,
+                "active_account": clean,
+                "accounts": accounts,
+            }))
+            .into_response()
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

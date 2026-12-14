@@ -142,6 +142,7 @@
           </div>
           <div class="alert-actions">
             <button type="button" id="alert-show-browser-btn" class="flat-btn flat-btn-primary">Show Browser</button>
+            <button type="button" id="alert-switch-account-btn" class="flat-btn">Switch Account</button>
             <button type="button" id="alert-check-btn" class="flat-btn">Re-check</button>
           </div>
         </div>
@@ -357,6 +358,16 @@
           <label class="check-inline"><input type="checkbox" id="new-proj-agents" class="native-check" checked> <span>Create AGENTS.md</span></label>
           <button type="button" id="create-proj-btn" class="flat-btn">Create &amp; Open</button>
         </div>
+      </div>
+
+      <div class="dialog-section">
+        <div class="field-label">Google Account Profile</div>
+        <div id="account-pills-list" class="account-pills-row"></div>
+        <div class="inline-field-row" style="margin-top:8px;">
+          <input type="text" id="new-account-input" class="text-input mono" placeholder="New or saved account name (e.g. work, alt)">
+          <button type="button" id="switch-account-btn" class="flat-btn">Switch / Add</button>
+        </div>
+        <div class="settings-sub" style="margin-top:4px;">Each account gets its own isolated persistent Chrome profile. New accounts open visibly for Google Sign-In.</div>
       </div>
 
       <div class="settings-row">

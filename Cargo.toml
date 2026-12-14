@@ -1,6 +1,6 @@
 [package]
 name = "gemini-harness"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Antigravity-style local coding and automation harness powered by an authenticated gemini.google.com web session via CDP."
 

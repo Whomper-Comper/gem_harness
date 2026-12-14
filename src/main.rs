@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use gemini_harness::agent::{AgentOrchestrator, ServerEvent};
+use gemini_harness::agent::{AgentOrchestrator, ServerEvent, sweep_stale_tmp_payloads};
 use gemini_harness::browser::selectors::SelectorsConfig;
 use gemini_harness::browser::{BrowserManager, launch_app_window};
 use gemini_harness::config::{HarnessConfig, SafetyMode, normalize_display_path};
@@ -47,6 +47,10 @@ struct Cli {
     /// Custom Chrome persistent user-data-dir
     #[arg(long)]
     profile_dir: Option<PathBuf>,
+
+    /// Named Google account profile slot (e.g. default, work, personal)
+    #[arg(long)]
+    account: Option<String>,
 
     /// Default to Safe Auto mode (confirm non-allowlisted shell commands)
     #[arg(long)]
@@ -111,6 +115,7 @@ async fn main() -> Result<()> {
         headless_override,
         cli.chrome,
         cli.profile_dir,
+        cli.account,
         safety_override,
         cli.app,
         cli.gemini_url,
@@ -118,6 +123,10 @@ async fn main() -> Result<()> {
         cli.allow_self_edit,
     )?;
     config.ensure_dirs()?;
+    let swept = sweep_stale_tmp_payloads(&config.data_dir, Duration::from_secs(600));
+    if swept > 0 {
+        tracing::info!("Swept {swept} stale temporary payload file(s) from tmp/");
+    }
 
     let store = Store::open(&config.db_path())?;
 
@@ -178,6 +187,7 @@ async fn main() -> Result<()> {
         selectors,
         config.headless,
     );
+    browser.set_account_name(config.active_account_name()).await;
 
     let executor = ToolExecutor::new(
         store.clone(),
@@ -200,6 +210,10 @@ async fn main() -> Result<()> {
         config.allow_self_edit,
         config.max_instruction_chars,
         config.default_reasoning.clone(),
+    )
+    .with_upload_thresholds(
+        config.prompt_upload_threshold_bytes,
+        config.max_uploaded_tool_result_bytes,
     );
 
     // Per-launch 256-bit random session token protecting 127.0.0.1 API & WebSocket

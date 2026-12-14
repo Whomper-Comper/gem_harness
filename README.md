@@ -1,4 +1,4 @@
-# `gemini-harness` — Antigravity-Style Gemini Web Harness (v0.2)
+# `gemini-harness` — Antigravity-Style Gemini Web Harness (v0.2.1)
 
 A single-binary Rust local agentic coding and automation harness backed by your authenticated `https://gemini.google.com` web session over Chrome DevTools Protocol (CDP), paired with a dedicated Antigravity-style pure-black dark IDE Web UI.
 
@@ -22,9 +22,10 @@ A single-binary Rust local agentic coding and automation harness backed by your 
   - Built-in **Rules** modal lets you inspect active instruction layers and edit/save Global or Workspace `AGENTS.md` live.
 - **Local Composer Slash Commands**:
   - `/model [query]`, `/think <fast|medium|deep>`, `/quota`, `/rules`, `/workspace`, `/browser`, and `/new`.
-- **Toggleable Headless / Visible Chrome & Reliable Headless Dispatch**:
+- **Toggleable Headless / Visible Chrome, Multi-Account Profiles & Reliable Dispatch**:
   - Persistent browser-specific `--user-data-dir` under `%LOCALAPPDATA%\gemini-harness\profiles\` (preserving Windows App-Bound Encryption) without `--enable-automation`.
-  - Post-send composer verification with reactive input notification and CDP `Input.dispatchKeyEvent` `Enter` fallback prevents headless messages from stalling in the editor.
+  - **Multi-Account Switcher**: Pass `--account <name>` or switch/add accounts live from Settings or the alert banner (`GET /api/browser/accounts`, `POST /api/browser/accounts/switch`); each account gets an isolated Chrome profile (`profiles/accounts/<name>/`) and CDP automatically reattaches across tab/auth redirects.
+  - Fast atomic composer paste (`pasteTextAtomic` with `Input.insertText` fallback), direct `DOM.setFileInputFiles` upload fast-path, auto-deleting temp `.md` `[TOOL_RESULTS]` transport for oversized tool replies (`TempPayloadGuard`), and strict dispatch verification (`user_query_count` / `response_count` / `is_streaming`) with trusted CDP `Enter` fallback.
   - Flip **Show Browser** ON anytime from the top bar, sidebar, or Settings to sign into `accounts.google.com` or inspect the live page; flip OFF to return to `--headless=new` while preserving the active `gemini.google.com/app/...` URL.
 - **Full Structured Tool Loop**:
   - `run_command` (Windows Job Object process-tree kill on timeout/stop, closed stdin, live streaming stdout/stderr, full output logs)
@@ -58,6 +59,7 @@ cargo run --release -- --app --workspace "C:\path\to\your\project"
 | `--headless`            | Explicitly force headless mode on startup                                   |
 | `--chrome <PATH>`       | Custom path to Chrome/Edge executable                                       |
 | `--profile-dir <DIR>`   | Custom persistent Chrome user-data directory                                |
+| `--account <NAME>`      | Named Google account profile slot (`default` or isolated `accounts/<name>`) |
 | `--safe-auto`           | Default to Safe Auto mode (confirm non-allowlisted shell commands)          |
 | `--app`                 | Open the local Web UI in a standalone Chrome `--app` window                 |
 | `--gemini-url <URL>`    | Custom target URL (default `https://gemini.google.com/app`)                 |
