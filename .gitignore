@@ -10,3 +10,4 @@ config.local.toml
 workspaces/
 _harness_snapshot.txt
 apply_stage*.ps1
+HANDOFF.md

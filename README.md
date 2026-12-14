@@ -1,40 +1,47 @@
-# `gemini-harness` — Antigravity-Style Gemini Web Harness (v0.2.1)
+# `gemini-harness` — Antigravity-Style Gemini Web Harness (v0.3.1)
 
-A single-binary Rust local agentic coding and automation harness backed by your authenticated `https://gemini.google.com` web session over Chrome DevTools Protocol (CDP), paired with a dedicated Antigravity-style pure-black dark IDE Web UI.
+A single-binary Rust local agentic coding and automation harness backed by your authenticated `https://gemini.google.com` web session over Chrome DevTools Protocol (CDP) or Firefox WebDriver BiDi, paired with a dedicated Antigravity-style pure-black dark IDE Web UI.
 
 ## Key Features
 
 - **Antigravity-Style Local Web UI** (`http://127.0.0.1:3141`, or standalone borderless window with `--app`):
-  - Clean chat stream with collapsible `<details>` tool-execution cards, live streaming command output, Markdown tables, inline colorized unified diffs, and 1-click **Revert** via pre-edit SQLite snapshots.
+  - Clean chat stream with collapsible `<details>` tool-execution cards, live streaming command output, Markdown tables, syntax-highlighted code blocks (`web/highlight.js`), inline colorized unified diffs, and 1-click **Revert** via pre-edit SQLite snapshots.
+  - Native branding & SVG/PNG/ICO app icons (`build.rs` `winresource`, `/favicon.ico`, `web/icons.js`), non-blocking dark toasts and `<dialog>` modals, vertical tool rail, and `Ctrl+K` command palette.
   - **Live Reasoning & Thought Dropdowns**: Dual-channel DOM extraction streams live `<model-thoughts>` reasoning into an expandable `Thinking…` card while keeping decoy tool blocks inside thoughts strictly quarantined from the tool parser, then auto-collapses into `Thought process` above each assistant reply.
   - Hides Turn-1 system bootstrap boilerplate and automatic `[TOOL_RESULTS]` replies from the default stream while keeping them inspectable in the **Protocol** inspector tab.
-- **Bottom-Bar Model, Reasoning Effort & Quota Controls**:
-  - **Model Picker Pill**: Inspect and switch active Gemini models (`2.5 Pro`, `2.5 Flash`, `Deep Think`, etc.) directly from the composer bar over CDP.
+- **Bottom-Bar Model, Reasoning Effort & Live Quota Controls**:
+  - **Model Picker Pill**: Inspect and switch active Gemini models (`2.5 Pro`, `2.5 Flash`, `Deep Think`, etc.) directly from the composer bar.
   - **Reasoning Effort Pill**: Set per-session `Fast`, `Balanced`, or `Deep Think` directives injected into Turn-1 `<reasoning_directive>` and synced with Gemini's reasoning toggle.
-  - **Quota Tracker & Cooldowns**: Tracks rolling 3h / 24h requests across `Pro`, `Thinking`, and `Fast` tiers, session user vs. tool-loop turns, estimated tokens, plan presets (`Free`, `AI Pro`, `AI Ultra`), and live rate-limit cooldown countdowns.
-- **Workspace Switcher & Self-Repo Protection**:
+  - **Live Gemini Usage Limits & Activity (`POST /api/quota/refresh`)**: Scrapes actual live usage percentages, plan label, and reset timers directly from Gemini Web's **Settings -> Usage Limits** page (no guessed caps), paired with observed local rolling 3h / 24h counts, session turn/token telemetry, and rate-limit cooldown countdowns.
+- **Workspace Switcher, `@file` Auto-Attach & Self-Repo Protection**:
   - Top-bar workspace breadcrumb displays git branch/dirty status and a `Protected Repo` badge when inspecting `gemini-harness` itself.
   - Launching inside `gemini-harness` without `--workspace` or `--allow-self-edit` automatically falls back to your most recent external workspace or an isolated scratch sandbox (`%LOCALAPPDATA%\gemini-harness\workspaces\scratch`).
-  - Mutating tools (`write_file`, `edit_file`, `run_command`) targeting `gemini-harness` require explicit Danger Guard approval unless unlocked via `--allow-self-edit` or the Workspace modal toggle.
-  - 1-click recent workspace switching plus **Create New Project** (`git init` + starter `AGENTS.md`).
+  - Mutating tools (`write_file`, `edit_file`, `multi_edit_file`, `run_command`) targeting `gemini-harness` require explicit Danger Guard approval unless unlocked via `--allow-self-edit` or the Workspace modal toggle.
+  - 1-click recent workspace switching, `library.json` workspace picker, and **Create New Project** (`git init` + starter `AGENTS.md`).
+  - **`@file` Fuzzy Autocomplete & Auto-Attach (`src/tools/auto_attach.rs`)**: Type `@` to fuzzy-pick workspace files or reference files/screenshots naturally, with SHA-256 deduplication per thread.
+  - **SQLite WAL + FTS5 Search & Export**: Full-text session search, WebSocket sequence-number gap replay, and `/export` + `/handoff` session exports.
 - **Global & Workspace `AGENTS.md` Rules Inspector**:
   - Automatically discovers, deduplicates, and merges `~/.antigravity/AGENTS.md`, `~/.antigravity/rules/*.md`, `~/.gemini/GEMINI.md`, `%LOCALAPPDATA%\gemini-harness\AGENTS.md`, and workspace `AGENTS.md` / `.antigravity/rules/*.md` (supporting YAML frontmatter `name`, `enabled`, `always_apply`).
   - Built-in **Rules** modal lets you inspect active instruction layers and edit/save Global or Workspace `AGENTS.md` live.
 - **Local Composer Slash Commands**:
-  - `/model [query]`, `/think <fast|medium|deep>`, `/quota`, `/rules`, `/workspace`, `/browser`, and `/new`.
-- **Toggleable Headless / Visible Chrome, Multi-Account Profiles & Reliable Dispatch**:
-  - Persistent browser-specific `--user-data-dir` under `%LOCALAPPDATA%\gemini-harness\profiles\` (preserving Windows App-Bound Encryption) without `--enable-automation`.
-  - **Multi-Account Switcher**: Pass `--account <name>` or switch/add accounts live from Settings or the alert banner (`GET /api/browser/accounts`, `POST /api/browser/accounts/switch`); each account gets an isolated Chrome profile (`profiles/accounts/<name>/`) and CDP automatically reattaches across tab/auth redirects.
-  - Fast atomic composer paste (`pasteTextAtomic` with `Input.insertText` fallback), direct `DOM.setFileInputFiles` upload fast-path, auto-deleting temp `.md` `[TOOL_RESULTS]` transport for oversized tool replies (`TempPayloadGuard`), and strict dispatch verification (`user_query_count` / `response_count` / `is_streaming`) with trusted CDP `Enter` fallback.
-  - Flip **Show Browser** ON anytime from the top bar, sidebar, or Settings to sign into `accounts.google.com` or inspect the live page; flip OFF to return to `--headless=new` while preserving the active `gemini.google.com/app/...` URL.
-- **Full Structured Tool Loop**:
-  - `run_command` (Windows Job Object process-tree kill on timeout/stop, closed stdin, live streaming stdout/stderr, full output logs)
-  - `read_file`, `write_file`, `edit_file` (CRLF-safe matching preserving original line endings, unique-match guard, pre-edit snapshots & diffs)
+  - `/model [query]`, `/think <fast|medium|deep>`, `/quota`, `/rules`, `/workspace`, `/browser`, `/export`, `/handoff`, and `/new`.
+- **Dual Browser Engines (Chrome CDP + Firefox WebDriver BiDi), Multi-Account Identity & Reliable Dispatch**:
+  - **Chrome CDP** (`--browser chrome`, default) and **Firefox WebDriver BiDi** (`--browser firefox`, dedicated low-RAM `-profile -no-remote` with persistent `"Gemini Harness"` container tab isolation) unified behind `BrowserBackend`.
+  - Persistent browser-specific profiles under `%LOCALAPPDATA%\gemini-harness\profiles\` without `--enable-automation`.
+  - **Multi-Account Switcher with Avatar & Email Indicator**: Pass `--account <name>` or switch/add accounts live from Settings or the alert banner (`GET /api/browser/accounts`, `POST /api/browser/accounts/switch`); caches each signed-in Google account's avatar, display name, and email in SQLite and displays it on the topbar browser pill and Settings switcher.
+  - Fast atomic composer paste (`pasteTextAtomic` with `Input.insertText` fallback), direct `DOM.setFileInputFiles` upload fast-path, auto-deleting temp `.md` `[TOOL_RESULTS]` transport for oversized tool replies (`TempPayloadGuard`), and strict dispatch verification (`user_query_count` / `response_count` / `is_streaming`) with trusted `Enter` fallback.
+  - Flip **Show Browser** ON anytime from the top bar, sidebar, or Settings to sign into `accounts.google.com` or inspect the live page; flip OFF to return to headless mode while preserving the active `gemini.google.com/app/...` URL.
+- **Full Structured Tool Loop (Batched Parallel Execution)**:
+  - `run_command` (Windows Job Object process-tree kill on timeout/stop, partial timeout output preservation, closed stdin, live streaming stdout/stderr, full output logs)
+  - `read_file`, `write_file`, `edit_file`, `multi_edit_file`, `file_outline` (CRLF-safe matching preserving original line endings, unique-match guard, BOM/line-range hints, pre-edit snapshots & diffs)
+  - `git_status`, `git_diff`, `run_verify` (repo inspection and project verification runner)
   - `list_dir`, `search_files` (`.gitignore`-aware pure Rust via `ignore` + `regex`)
-  - `attach_file` (uploads local files directly into `gemini.google.com` via CDP file-chooser interception / `DOM.setFileInputFiles`)
-  - `send_file` (delivers previewable/downloadable artifacts to the local Web UI)
+  - `attach_file` (uploads local files directly into `gemini.google.com`) and `send_file` (delivers previewable/downloadable artifacts to the local Web UI)
+  - `request_continue` and `ask_user` for controlled multi-step execution
+- **`Discord-Antigravity-MCP` Bridge (`src/integrations/discord_bridge.rs`)**:
+  - Optional Connect-RPC compatibility (`ListConversations`, `CreateConversation`), 60s `/api/v1/ls-heartbeat`, native `long-work-ping` to `/api/v1/notify`, automatic `claim_task`/`complete_task` scoped strictly to `[Discord Session Context]` prompts, and port `3141` collision guard.
 - **Hybrid Automatic + Danger Guard & Localhost Security**:
-  - Default **Full Auto + Danger Guard** (with live UI toggle to **Safe Auto**): pauses with interactive **Approve & Run / Deny** cards whenever Gemini sets `"dangerous": true` / `[DANGEROUS]` or local safety rules catch destructive commands, workspace escapes, or protected self-repo edits.
+  - Default **Full Auto + Danger Guard** (with live UI / CLI switches for **Safe Auto**, **Turbo**, and **Dangerous**): pauses with interactive **Approve & Run / Deny** cards whenever Gemini sets `"dangerous": true` / `[DANGEROUS]` or local safety rules catch destructive commands, sensitive files, shell-wrapper escapes, workspace escapes, or protected self-repo edits.
   - Local server enforces per-launch 256-bit random session token (`HttpOnly; SameSite=Strict` cookie + Bearer auth) plus strict `Host` and `Origin` header validation to block CSRF, DNS rebinding, and Cross-Site WebSocket Hijacking.
 
 ## Quick Start
@@ -43,28 +50,37 @@ A single-binary Rust local agentic coding and automation harness backed by your 
 cargo run --release
 ```
 
-Open the tokenized URL printed in your terminal, or pass `--app` to launch a standalone Chrome app window automatically:
+Open the tokenized URL printed in your terminal, or pass `--app` to launch a standalone app window automatically:
 
 ```powershell
 cargo run --release -- --app --workspace "C:\path\to\your\project"
 ```
 
+To use Firefox WebDriver BiDi instead of Chrome:
+
+```powershell
+cargo run --release -- --browser firefox --workspace "C:\path\to\your\project"
+```
+
 ### CLI Options
 
-| Flag                    | Description                                                                 |
-| ----------------------- | --------------------------------------------------------------------------- |
-| `--port <PORT>`         | Local Web UI port (default `3141`)                                          |
-| `-w, --workspace <DIR>` | Initial workspace root directory (defaults to recent workspace or scratch)  |
-| `--headed`              | Start Chrome visibly instead of headless                                    |
-| `--headless`            | Explicitly force headless mode on startup                                   |
-| `--chrome <PATH>`       | Custom path to Chrome/Edge executable                                       |
-| `--profile-dir <DIR>`   | Custom persistent Chrome user-data directory                                |
-| `--account <NAME>`      | Named Google account profile slot (`default` or isolated `accounts/<name>`) |
-| `--safe-auto`           | Default to Safe Auto mode (confirm non-allowlisted shell commands)          |
-| `--app`                 | Open the local Web UI in a standalone Chrome `--app` window                 |
-| `--gemini-url <URL>`    | Custom target URL (default `https://gemini.google.com/app`)                 |
-| `--no-browser`          | Start the local server without auto-spawning Chrome                         |
-| `--allow-self-edit`     | Explicitly unlock mutating edits inside the `gemini-harness` repo itself    |
+| Flag                                | Description                                                                 |
+| ----------------------------------- | --------------------------------------------------------------------------- |
+| `--port <PORT>`                     | Local Web UI port (default `3141`)                                          |
+| `-w, --workspace <DIR>`             | Initial workspace root directory (defaults to recent workspace or scratch)  |
+| `--headed`                          | Start browser visibly instead of headless                                   |
+| `--headless`                        | Explicitly force headless mode on startup                                   |
+| `--browser <ENGINE>`                | Browser engine to use (`chrome` or `firefox`)                               |
+| `--chrome <PATH>` / `--browser-path`| Custom path to Chrome/Edge/Firefox executable                               |
+| `--profile-dir <DIR>`               | Custom persistent browser profile directory                                 |
+| `--account <NAME>`                  | Named Google account profile slot (`default` or isolated `accounts/<name>`) |
+| `--safe-auto`                       | Default to Safe Auto mode (confirm non-allowlisted shell commands)          |
+| `--turbo`                           | Default to Turbo mode (allow working outside the workspace sandbox)         |
+| `--dangerous`                       | Default to Dangerous mode (bypass safety prompts and sandbox limits)        |
+| `--app`                             | Open the local Web UI in a standalone `--app` window                        |
+| `--gemini-url <URL>`                | Custom target URL (default `https://gemini.google.com/app`)                 |
+| `--no-browser`                      | Start the local server without auto-spawning a browser                      |
+| `--allow-self-edit`                 | Explicitly unlock mutating edits inside the `gemini-harness` repo itself    |
 
 ## Updating `gemini.google.com` Selectors
 
@@ -76,4 +92,4 @@ DOM selectors live in [`selectors.json`](selectors.json) (and can also be overri
 cargo test --all-targets
 ```
 
-Includes unit tests (`src/*` and `tests/unit_tests.rs`) for workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, quota tier/cooldown parsing, tool parsing, self-repo safety policy, CRLF-safe file edits/revert, and localhost server security, plus a full headless-Chrome CDP integration test (`tests/mock_gemini_e2e.rs`) covering model switching, dual-channel `<model-thoughts>` extraction, decoy tool quarantine, 3-turn tool execution, file upload, and quota accounting.
+Includes 23 tests across `src/*`, `tests/unit_tests.rs`, and `tests/mock_gemini_e2e.rs` covering workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, live Gemini Usage Limits parsing, Google account identity caching, parallel batching prompts, tool parsing & safety hardening, `@file` auto-attach & FTS5 search, Discord-Antigravity-MCP Connect-RPC callbacks, Firefox WebDriver BiDi mock sessions, localhost server security, and a full headless-Chrome CDP end-to-end agent loop.
