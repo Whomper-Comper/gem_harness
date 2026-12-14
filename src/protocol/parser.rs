@@ -7,6 +7,11 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
+    "multi_edit_file",
+    "file_outline",
+    "git_status",
+    "git_diff",
+    "run_verify",
     "list_dir",
     "search_files",
     "attach_file",
@@ -14,6 +19,12 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "request_continue",
     "ask_user",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEditPatch {
+    pub target: String,
+    pub replacement: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionOption {
@@ -68,6 +79,35 @@ pub enum ToolKind {
         target: String,
         replacement: String,
     },
+    MultiEditFile {
+        path: String,
+        edits: Vec<FileEditPatch>,
+    },
+    FileOutline {
+        path: String,
+        #[serde(default)]
+        max_items: Option<usize>,
+    },
+    GitStatus {
+        #[serde(default = "default_dot")]
+        path: String,
+    },
+    GitDiff {
+        #[serde(default = "default_dot")]
+        path: String,
+        #[serde(default)]
+        staged: bool,
+        #[serde(default)]
+        max_lines: Option<usize>,
+    },
+    RunVerify {
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default = "default_dot")]
+        cwd: String,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     ListDir {
         #[serde(default = "default_dot")]
         path: String,
@@ -116,6 +156,11 @@ impl ToolKind {
             ToolKind::ReadFile { .. } => "read_file",
             ToolKind::WriteFile { .. } => "write_file",
             ToolKind::EditFile { .. } => "edit_file",
+            ToolKind::MultiEditFile { .. } => "multi_edit_file",
+            ToolKind::FileOutline { .. } => "file_outline",
+            ToolKind::GitStatus { .. } => "git_status",
+            ToolKind::GitDiff { .. } => "git_diff",
+            ToolKind::RunVerify { .. } => "run_verify",
             ToolKind::ListDir { .. } => "list_dir",
             ToolKind::SearchFiles { .. } => "search_files",
             ToolKind::AttachFile { .. } => "attach_file",
@@ -128,7 +173,11 @@ impl ToolKind {
     pub fn is_mutating(&self) -> bool {
         matches!(
             self,
-            ToolKind::RunCommand { .. } | ToolKind::WriteFile { .. } | ToolKind::EditFile { .. }
+            ToolKind::RunCommand { .. }
+                | ToolKind::WriteFile { .. }
+                | ToolKind::EditFile { .. }
+                | ToolKind::MultiEditFile { .. }
+                | ToolKind::RunVerify { .. }
         )
     }
 
@@ -136,6 +185,9 @@ impl ToolKind {
         matches!(
             self,
             ToolKind::ReadFile { .. }
+                | ToolKind::FileOutline { .. }
+                | ToolKind::GitStatus { .. }
+                | ToolKind::GitDiff { .. }
                 | ToolKind::ListDir { .. }
                 | ToolKind::SearchFiles { .. }
                 | ToolKind::AttachFile { .. }

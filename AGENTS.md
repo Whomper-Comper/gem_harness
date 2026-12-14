@@ -20,8 +20,8 @@
 
 ## Continuation & Tool-Loop Discipline
 - **Always emit `request_continue` if work remains:** Never stop mid-task with a status update when more edits, tests, or git steps remain. If a turn runs near a limit or needs another step without running a mutating tool, emit `{"tool": "request_continue", "reason": "..."}` so the harness automatically continues execution.
-- **Use exact declared tool names:** Only emit tools listed in `KNOWN_TOOLS` (`run_command`, `read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `attach_file`, `send_file`, `request_continue`, `ask_user`). Never invent alias tool names like `replace_in_file`.
+- **Use exact declared tool names:** Only emit tools listed in `KNOWN_TOOLS` (`run_command`, `read_file`, `write_file`, `edit_file`, `multi_edit_file`, `file_outline`, `git_status`, `git_diff`, `run_verify`, `list_dir`, `search_files`, `attach_file`, `send_file`, `request_continue`, `ask_user`). Never invent alias tool names like `replace_in_file`.
 
 ## Status
-- Verified Build 0 (`v0.2.1`) implementation (`cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`: 17/17 passing, `node --check` on `src/browser/bridge.js` & `web/app.js`).
+- Verified Build 1 (`v0.2.2`) implementation (`cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`: 18/18 passing, `node --check web/app.js`).
 - Helper build-swap script: `scripts/switch-build.ps1` (do not run unprompted when release EXE builds are gated).

@@ -146,6 +146,11 @@ Available tools:
 - read_file: {{"tool":"read_file","path":"...","start_line":1,"end_line":200}}
 - write_file: {{"tool":"write_file","path":"...","content":"...","dangerous":false,"danger_reason":"..."}}
 - edit_file: {{"tool":"edit_file","path":"...","target":"exact text","replacement":"new text"}}
+- multi_edit_file: {{"tool":"multi_edit_file","path":"...","edits":[{{"target":"...","replacement":"..."}}]}} (applies multiple atomic edits to one file in order)
+- file_outline: {{"tool":"file_outline","path":"...","max_items":120}} (lists top-level symbols/functions/structs/classes with line numbers)
+- git_status: {{"tool":"git_status","path":"."}} (short git status and branch info)
+- git_diff: {{"tool":"git_diff","path":".","staged":false,"max_lines":400}} (git diff output)
+- run_verify: {{"tool":"run_verify","command":null,"cwd":".","timeout_secs":180}} (runs project verification/test checks; auto-detects stack if command omitted)
 - list_dir: {{"tool":"list_dir","path":".","depth":2}}
 - search_files: {{"tool":"search_files","pattern":"...","path":".","glob":"*.rs"}}
 - attach_file: {{"tool":"attach_file","path":"..."}} (uploads a local file into this chat on the next reply so you can inspect it)

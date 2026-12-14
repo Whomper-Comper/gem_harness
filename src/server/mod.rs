@@ -845,11 +845,23 @@ async fn submit_prompt(
     }
 }
 
-async fn list_queue(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct QueueQuery {
+    session_id: Option<String>,
+}
+
+async fn list_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<QueueQuery>,
+) -> Response {
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
-    let queue = state.orchestrator.list_queue().await;
+    let queue = state
+        .orchestrator
+        .list_queue(query.session_id.as_deref())
+        .await;
     axum::Json(serde_json::json!({ "queue": queue })).into_response()
 }
 
@@ -857,11 +869,16 @@ async fn remove_queued_message(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<QueueQuery>,
 ) -> Response {
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
-    match state.orchestrator.remove_queued_message(&id).await {
+    match state
+        .orchestrator
+        .remove_queued_message(&id, query.session_id.as_deref())
+        .await
+    {
         Ok(queue) => {
             axum::Json(serde_json::json!({ "removed": true, "queue": queue })).into_response()
         }
@@ -869,11 +886,18 @@ async fn remove_queued_message(
     }
 }
 
-async fn clear_queue(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn clear_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<QueueQuery>,
+) -> Response {
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
-    let queue = state.orchestrator.clear_queue().await;
+    let queue = state
+        .orchestrator
+        .clear_queue(query.session_id.as_deref())
+        .await;
     axum::Json(serde_json::json!({ "cleared": true, "queue": queue })).into_response()
 }
 

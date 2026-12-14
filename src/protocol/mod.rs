@@ -2,7 +2,8 @@ pub mod parser;
 pub mod prompt;
 
 pub use parser::{
-    ParsedResponse, QuestionOption, ToolCall, ToolKind, UserQuestionItem, parse_response,
+    FileEditPatch, ParsedResponse, QuestionOption, ToolCall, ToolKind, UserQuestionItem,
+    parse_response,
 };
 pub use prompt::{
     PromptContext, ToolResultEnvelope, build_bootstrap_prompt, build_bootstrap_prompt_rich,

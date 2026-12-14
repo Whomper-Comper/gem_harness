@@ -2336,6 +2336,14 @@ els.promptInput.addEventListener("input", () => {
 });
 
 els.promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (!els.modelPopover.hidden || !els.quotaPopover.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeComposerPopovers();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     els.composerForm.requestSubmit();
@@ -2345,7 +2353,8 @@ els.promptInput.addEventListener("keydown", (e) => {
 els.composerForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const prompt = els.promptInput.value.trim();
-  const attachmentIds = state.stagedUploads.map((a) => a.id);
+  const previousStaged = [...state.stagedUploads];
+  const attachmentIds = previousStaged.map((a) => a.id);
   if (!prompt && attachmentIds.length === 0) return;
 
   if (attachmentIds.length === 0 && prompt.startsWith("/")) {
@@ -2373,6 +2382,8 @@ els.composerForm.addEventListener("submit", async (e) => {
     });
   } catch (err) {
     els.promptInput.value = prompt;
+    state.stagedUploads = previousStaged;
+    renderStagedUploads();
     alert(err.message);
   }
 });

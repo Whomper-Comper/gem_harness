@@ -575,3 +575,88 @@ fn account_profiles_and_tmp_payload_sweep_work() {
     assert!(!turn_file.exists());
     assert!(keep_other.exists());
 }
+
+#[tokio::test]
+async fn build1_safety_hardening_and_new_tools_work() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = Store::open(&tmp.path().join("test.db")).unwrap();
+    let session = store
+        .create_session("build1", &ws.to_string_lossy())
+        .unwrap();
+    let executor = ToolExecutor::new(store, tmp.path().join("logs"), tmp.path().join("art"), 30);
+    let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    // Safety: sensitive file read (.env) requires approval
+    let env_read = &parse_response(
+        r#"```antigravity-tool
+{"tool": "read_file", "path": ".env"}
+```"#,
+    )
+    .tool_calls[0];
+    assert!(
+        evaluate_safety_with_policy(env_read, &ws, SafetyMode::FullAutoDangerGuard, true)
+            .requires_approval()
+    );
+
+    // Safety: shell wrapper unwrapping catches dangerous inner commands
+    let wrapped_danger = &parse_response(
+        r#"```antigravity-tool
+{"tool": "run_command", "command": "powershell -NoProfile -Command \"git reset --hard HEAD\"", "cwd": "."}
+```"#,
+    )
+    .tool_calls[0];
+    assert!(
+        evaluate_safety_with_policy(wrapped_danger, &ws, SafetyMode::FullAutoDangerGuard, true)
+            .requires_approval()
+    );
+
+    // Safety: shell wrapper unwrapping allows safe allowlisted command in SafeAuto
+    let wrapped_safe = &parse_response(
+        r#"```antigravity-tool
+{"tool": "run_command", "command": "cmd /c \"git status\"", "cwd": "."}
+```"#,
+    )
+    .tool_calls[0];
+    assert!(
+        !evaluate_safety_with_policy(wrapped_safe, &ws, SafetyMode::SafeAuto, true)
+            .requires_approval()
+    );
+
+    // Tool: BOM-safe multi_edit_file + file_outline + nearby line hints
+    let sample = ws.join("sample.rs");
+    std::fs::write(
+        &sample,
+        "\u{feff}pub fn alpha() -> i32 {\r\n    1\r\n}\r\npub fn beta() -> i32 {\r\n    2\r\n}\r\n",
+    )
+    .unwrap();
+
+    let multi_call = &parse_response(
+        r#"```antigravity-tool
+{"tool": "multi_edit_file", "path": "sample.rs", "edits": [{"target": "    1", "replacement": "    10"}, {"target": "    2", "replacement": "    20"}]}
+```"#,
+    )
+    .tool_calls[0];
+    let res = executor
+        .execute(&session.id, &ws, multi_call, |_| {}, cancel_rx.clone())
+        .await;
+    assert_eq!(res.status, "succeeded");
+    let updated = std::fs::read_to_string(&sample).unwrap();
+    assert!(updated.starts_with('\u{feff}'));
+    assert!(updated.contains("    10\r\n"));
+    assert!(updated.contains("    20\r\n"));
+
+    let outline_call = &parse_response(
+        r#"```antigravity-tool
+{"tool": "file_outline", "path": "sample.rs"}
+```"#,
+    )
+    .tool_calls[0];
+    let outline_res = executor
+        .execute(&session.id, &ws, outline_call, |_| {}, cancel_rx)
+        .await;
+    assert_eq!(outline_res.status, "succeeded");
+    assert!(outline_res.output.contains("pub fn alpha"));
+    assert!(outline_res.output.contains("pub fn beta"));
+}

@@ -140,13 +140,51 @@ fn has_shell_metacharacters(cmd: &str) -> bool {
         || cmd.contains('\r')
 }
 
+fn unwrap_shell_wrappers(command: &str) -> String {
+    static WRAPPER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = WRAPPER_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)^(?:(?:cmd(?:\.exe)?)\s+(?:/[a-z]+\s+)*/c|(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[a-z]+\s+)*(?:-command|-c)|(?:sh|bash|zsh)\s+(?:-[a-z]+\s+)*-c)\s+(.+)$"#,
+        )
+        .expect("valid shell wrapper regex")
+    });
+
+    let mut current = command.trim().to_string();
+    for _ in 0..4 {
+        let Some(caps) = re.captures(&current) else {
+            break;
+        };
+        let mut inner = caps[1].trim().to_string();
+        if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+            || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+        {
+            inner = inner[1..inner.len() - 1].trim().to_string();
+        }
+        if inner.is_empty() || inner == current {
+            break;
+        }
+        current = inner;
+    }
+    current
+}
+
 fn is_sensitive_workspace_file(path: &Path) -> Option<&'static str> {
     let normalized = path
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
     if normalized.contains("/.git/hooks/") || normalized.ends_with("/.git/config") {
-        return Some("Modifies git internal configuration or hooks");
+        return Some("Targets git internal configuration or hooks");
+    }
+    if normalized.contains("/.ssh/")
+        || normalized.ends_with("/.env")
+        || normalized.contains("/.env.")
+        || normalized.ends_with("/id_rsa")
+        || normalized.ends_with("/id_ed25519")
+        || normalized.ends_with("/.npmrc")
+        || normalized.ends_with("/.pypirc")
+    {
+        return Some("Targets sensitive credentials or environment secrets");
     }
     None
 }
@@ -184,24 +222,30 @@ pub fn evaluate_safety_with_policy(
 
     match &call.kind {
         ToolKind::RunCommand { command, cwd, .. } => {
-            if let Ok((resolved_cwd, inside)) = resolve_workspace_path(workspace_root, cwd) {
-                if !inside && !allow_outside_workspace {
-                    reasons.push(format!(
-                        "Command working directory is outside workspace: {}",
-                        resolved_cwd.display()
-                    ));
+            match resolve_workspace_path(workspace_root, cwd) {
+                Ok((resolved_cwd, inside)) => {
+                    if !inside && !allow_outside_workspace {
+                        reasons.push(format!(
+                            "Command working directory is outside workspace: {}",
+                            resolved_cwd.display()
+                        ));
+                    }
+                    if !allow_self_edit && is_inside_harness_repo(&resolved_cwd) {
+                        reasons.push(SELF_REPO_REASON.to_string());
+                    }
                 }
-                if !allow_self_edit && is_inside_harness_repo(&resolved_cwd) {
-                    reasons.push(SELF_REPO_REASON.to_string());
+                Err(e) => {
+                    reasons.push(format!("Could not verify workspace boundary for cwd: {e}"));
                 }
             }
+            let unwrapped = unwrap_shell_wrappers(command);
             for rule in danger_command_rules() {
-                if rule.regex.is_match(command) {
+                if rule.regex.is_match(command) || rule.regex.is_match(&unwrapped) {
                     reasons.push(format!("Local safety rule: {}", rule.description));
                 }
             }
             if mode == SafetyMode::SafeAuto && reasons.is_empty() {
-                let trimmed = command.trim();
+                let trimmed = unwrapped.trim();
                 let is_allowlisted = !has_shell_metacharacters(trimmed)
                     && safe_auto_allowlist().iter().any(|re| re.is_match(trimmed));
                 if !is_allowlisted {
@@ -212,7 +256,46 @@ pub fn evaluate_safety_with_policy(
                 }
             }
         }
-        ToolKind::WriteFile { path, .. } | ToolKind::EditFile { path, .. } => {
+        ToolKind::RunVerify { command, cwd, .. } => {
+            match resolve_workspace_path(workspace_root, cwd) {
+                Ok((resolved_cwd, inside)) => {
+                    if !inside && !allow_outside_workspace {
+                        reasons.push(format!(
+                            "Verify working directory is outside workspace: {}",
+                            resolved_cwd.display()
+                        ));
+                    }
+                    if !allow_self_edit && is_inside_harness_repo(&resolved_cwd) {
+                        reasons.push(SELF_REPO_REASON.to_string());
+                    }
+                }
+                Err(e) => {
+                    reasons.push(format!("Could not verify workspace boundary for cwd: {e}"));
+                }
+            }
+            if let Some(cmd) = command.as_deref().filter(|s| !s.trim().is_empty()) {
+                let unwrapped = unwrap_shell_wrappers(cmd);
+                for rule in danger_command_rules() {
+                    if rule.regex.is_match(cmd) || rule.regex.is_match(&unwrapped) {
+                        reasons.push(format!("Local safety rule: {}", rule.description));
+                    }
+                }
+                if mode == SafetyMode::SafeAuto && reasons.is_empty() {
+                    let trimmed = unwrapped.trim();
+                    let is_allowlisted = !has_shell_metacharacters(trimmed)
+                        && safe_auto_allowlist().iter().any(|re| re.is_match(trimmed));
+                    if !is_allowlisted {
+                        reasons.push(
+                            "Safe Auto mode requires confirmation for non-allowlisted verify commands"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        ToolKind::WriteFile { path, .. }
+        | ToolKind::EditFile { path, .. }
+        | ToolKind::MultiEditFile { path, .. } => {
             match resolve_workspace_path(workspace_root, path) {
                 Ok((resolved, inside)) => {
                     if !inside && !allow_outside_workspace {
@@ -234,20 +317,40 @@ pub fn evaluate_safety_with_policy(
             }
         }
         ToolKind::ReadFile { path, .. }
-        | ToolKind::ListDir { path, .. }
-        | ToolKind::SearchFiles { path, .. }
+        | ToolKind::FileOutline { path, .. }
         | ToolKind::AttachFile { path }
-        | ToolKind::SendFile { path, .. } => {
-            if !allow_outside_workspace
-                && let Ok((resolved, inside)) = resolve_workspace_path(workspace_root, path)
-                && !inside
-            {
-                reasons.push(format!(
-                    "Target path is outside workspace root: {}",
-                    resolved.display()
-                ));
+        | ToolKind::SendFile { path, .. } => match resolve_workspace_path(workspace_root, path) {
+            Ok((resolved, inside)) => {
+                if !inside && !allow_outside_workspace {
+                    reasons.push(format!(
+                        "Target path is outside workspace root: {}",
+                        resolved.display()
+                    ));
+                }
+                if let Some(note) = is_sensitive_workspace_file(&resolved) {
+                    reasons.push(format!("Local safety rule: {note}"));
+                }
             }
-        }
+            Err(e) => {
+                reasons.push(format!("Could not verify workspace boundary for path: {e}"));
+            }
+        },
+        ToolKind::ListDir { path, .. }
+        | ToolKind::SearchFiles { path, .. }
+        | ToolKind::GitStatus { path }
+        | ToolKind::GitDiff { path, .. } => match resolve_workspace_path(workspace_root, path) {
+            Ok((resolved, inside)) => {
+                if !inside && !allow_outside_workspace {
+                    reasons.push(format!(
+                        "Target path is outside workspace root: {}",
+                        resolved.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                reasons.push(format!("Could not verify workspace boundary for path: {e}"));
+            }
+        },
         ToolKind::RequestContinue { .. } | ToolKind::AskUser { .. } => {}
     }
 

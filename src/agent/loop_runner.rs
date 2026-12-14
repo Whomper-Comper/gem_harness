@@ -337,27 +337,48 @@ impl AgentOrchestrator {
         Ok(())
     }
 
-    pub async fn list_queue(&self) -> Vec<QueuedMessage> {
-        self.runtime
-            .lock()
-            .await
-            .queued_messages
+    pub async fn list_queue(&self, session_id: Option<&str>) -> Vec<QueuedMessage> {
+        let rt = self.runtime.lock().await;
+        let filter_sid = session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
+            if rt.active_session_id.is_empty() {
+                None
+            } else {
+                Some(rt.active_session_id.as_str())
+            }
+        });
+        rt.queued_messages
             .iter()
+            .filter(|q| filter_sid.is_none_or(|sid| q.session_id == sid))
             .cloned()
             .collect()
     }
 
-    pub async fn remove_queued_message(&self, id: &str) -> Result<Vec<QueuedMessage>> {
+    pub async fn remove_queued_message(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<QueuedMessage>> {
         let (sid, queue, removed) = {
             let mut rt = self.runtime.lock().await;
-            let before = rt.queued_messages.len();
-            rt.queued_messages.retain(|q| q.id != id);
-            let removed = rt.queued_messages.len() < before;
-            (
-                rt.active_session_id.clone(),
-                rt.queued_messages.iter().cloned().collect::<Vec<_>>(),
-                removed,
-            )
+            let target_pos = rt.queued_messages.iter().position(|q| {
+                q.id == id
+                    && session_id
+                        .filter(|s| !s.trim().is_empty())
+                        .is_none_or(|sid| q.session_id == sid)
+            });
+            if let Some(pos) = target_pos {
+                let removed_item = rt.queued_messages.remove(pos).expect("valid queue index");
+                let item_sid = removed_item.session_id;
+                let remaining = rt
+                    .queued_messages
+                    .iter()
+                    .filter(|q| q.session_id == item_sid)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (item_sid, remaining, true)
+            } else {
+                (rt.active_session_id.clone(), Vec::new(), false)
+            }
         };
         if !removed {
             return Err(anyhow!("Queued message '{id}' not found"));
@@ -369,14 +390,22 @@ impl AgentOrchestrator {
         Ok(queue)
     }
 
-    pub async fn clear_queue(&self) -> Vec<QueuedMessage> {
-        let sid = {
+    pub async fn clear_queue(&self, session_id: Option<&str>) -> Vec<QueuedMessage> {
+        let target_sid = {
             let mut rt = self.runtime.lock().await;
-            rt.queued_messages.clear();
-            rt.active_session_id.clone()
+            let sid = session_id
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| rt.active_session_id.clone());
+            if sid.is_empty() {
+                rt.queued_messages.clear();
+            } else {
+                rt.queued_messages.retain(|q| q.session_id != sid);
+            }
+            sid
         };
         self.emit(ServerEvent::QueueUpdated {
-            session_id: sid,
+            session_id: target_sid,
             queue: Vec::new(),
         });
         Vec::new()
@@ -403,7 +432,12 @@ impl AgentOrchestrator {
                     created_at: Utc::now().to_rfc3339(),
                 };
                 rt.queued_messages.push_back(item.clone());
-                let queue: Vec<QueuedMessage> = rt.queued_messages.iter().cloned().collect();
+                let queue: Vec<QueuedMessage> = rt
+                    .queued_messages
+                    .iter()
+                    .filter(|q| q.session_id == session_id)
+                    .cloned()
+                    .collect();
                 drop(rt);
                 self.emit(ServerEvent::QueueUpdated { session_id, queue });
                 return Ok(Some(item));
@@ -451,16 +485,26 @@ impl AgentOrchestrator {
                     });
                 }
 
-                // Drain next queued message automatically unless user explicitly stopped the run
+                // Drain next queued message for the current session automatically unless user explicitly stopped the run
                 let next_job = {
                     let mut rt = this.runtime.lock().await;
-                    if !was_cancelled && let Some(next_item) = rt.queued_messages.pop_front() {
+                    if !was_cancelled
+                        && let Some(pos) = rt
+                            .queued_messages
+                            .iter()
+                            .position(|q| q.session_id == current_sid)
+                    {
+                        let next_item = rt.queued_messages.remove(pos).expect("valid queue index");
                         let (tx, rx) = watch::channel(false);
                         rt.active_session_id = next_item.session_id.clone();
                         rt.auto_turn = 0;
                         rt.cancel_tx = Some(tx);
-                        let remaining: Vec<QueuedMessage> =
-                            rt.queued_messages.iter().cloned().collect();
+                        let remaining: Vec<QueuedMessage> = rt
+                            .queued_messages
+                            .iter()
+                            .filter(|q| q.session_id == next_item.session_id)
+                            .cloned()
+                            .collect();
                         Some((next_item, rx, remaining))
                     } else {
                         rt.running = false;
@@ -954,6 +998,9 @@ impl AgentOrchestrator {
                     matches!(
                         c.kind,
                         ToolKind::ReadFile { .. }
+                            | ToolKind::FileOutline { .. }
+                            | ToolKind::GitStatus { .. }
+                            | ToolKind::GitDiff { .. }
                             | ToolKind::ListDir { .. }
                             | ToolKind::SearchFiles { .. }
                     ) && !evaluate_safety_with_policy(
@@ -1024,6 +1071,7 @@ impl AgentOrchestrator {
                 });
 
                 let outcomes = join_all(futs).await;
+                let mut any_failed = false;
                 for (mut exec_rec, (call, outcome)) in started_recs.into_iter().zip(outcomes) {
                     let _ = self.store.update_tool_execution(
                         &exec_rec.id,
@@ -1046,6 +1094,21 @@ impl AgentOrchestrator {
                     self.emit(ServerEvent::ToolCallFinished {
                         execution: exec_rec,
                     });
+                    if outcome.status == "failed" {
+                        any_failed = true;
+                        let sig = format!("{}:{}", call.kind.name(), call.raw_json);
+                        match &mut consecutive_same_error {
+                            Some((prev_sig, count)) if *prev_sig == sig => {
+                                *count += 1;
+                                if *count >= 3 {
+                                    repeated_error_paused = true;
+                                }
+                            }
+                            _ => {
+                                consecutive_same_error = Some((sig, 1));
+                            }
+                        }
+                    }
                     results.push(ToolResultEnvelope {
                         call_id: call.call_id.clone(),
                         tool_name: call.kind.name().to_string(),
@@ -1056,7 +1119,18 @@ impl AgentOrchestrator {
                         log_path: outcome.log_path,
                     });
                 }
-                consecutive_same_error = None;
+                if !any_failed {
+                    consecutive_same_error = None;
+                }
+                if *cancel_rx.borrow() {
+                    self.set_state(&session.id, AgentState::Idle, auto_turn + 1, None)
+                        .await;
+                    return Ok(RunSummary {
+                        turns_executed: auto_turn + 1,
+                        final_state: AgentState::Idle,
+                        final_prose,
+                    });
+                }
             } else {
                 for call in &parsed.tool_calls {
                     if *cancel_rx.borrow() {

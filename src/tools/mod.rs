@@ -2,16 +2,17 @@ pub mod safety;
 
 use crate::config::{normalize_display_path, strip_verbatim_prefix};
 use crate::process_tree::{ProcessJob, kill_process_tree};
-use crate::protocol::{ToolCall, ToolKind};
+use crate::protocol::{FileEditPatch, ToolCall, ToolKind};
 use crate::store::{ArtifactRecord, Store};
 use anyhow::{Context, Result, anyhow};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use similar::{ChangeTag, TextDiff};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -110,28 +111,152 @@ impl ToolExecutor {
                 path,
                 start_line,
                 end_line,
-            } => self.exec_read_file(workspace_root, path, *start_line, *end_line),
+            } => {
+                let this = self.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let start_line = *start_line;
+                let end_line = *end_line;
+                tokio::task::spawn_blocking(move || {
+                    this.exec_read_file(&ws, &path, start_line, end_line)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutcome::failed("read_file task failed", e.to_string())
+                })
+            }
             ToolKind::WriteFile { path, content } => {
-                self.exec_write_file(session_id, &call.call_id, workspace_root, path, content)
+                let this = self.clone();
+                let sid = session_id.to_string();
+                let cid = call.call_id.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let content = content.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.exec_write_file(&sid, &cid, &ws, &path, &content)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutcome::failed("write_file task failed", e.to_string())
+                })
             }
             ToolKind::EditFile {
                 path,
                 target,
                 replacement,
-            } => self.exec_edit_file(
-                session_id,
-                &call.call_id,
-                workspace_root,
+            } => {
+                let this = self.clone();
+                let sid = session_id.to_string();
+                let cid = call.call_id.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let target = target.clone();
+                let replacement = replacement.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.exec_edit_file(&sid, &cid, &ws, &path, &target, &replacement)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutcome::failed("edit_file task failed", e.to_string())
+                })
+            }
+            ToolKind::MultiEditFile { path, edits } => {
+                let this = self.clone();
+                let sid = session_id.to_string();
+                let cid = call.call_id.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let edits = edits.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.exec_multi_edit_file(&sid, &cid, &ws, &path, &edits)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutcome::failed("multi_edit_file task failed", e.to_string())
+                })
+            }
+            ToolKind::FileOutline { path, max_items } => {
+                let this = self.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let max_items = *max_items;
+                tokio::task::spawn_blocking(move || this.exec_file_outline(&ws, &path, max_items))
+                    .await
+                    .unwrap_or_else(|e| {
+                        ToolExecutionOutcome::failed("file_outline task failed", e.to_string())
+                    })
+            }
+            ToolKind::GitStatus { path } => {
+                self.exec_git_status(
+                    workspace_root,
+                    &call.call_id,
+                    path,
+                    Arc::new(on_stream_chunk),
+                    cancel_rx,
+                )
+                .await
+            }
+            ToolKind::GitDiff {
                 path,
-                target,
-                replacement,
-            ),
-            ToolKind::ListDir { path, depth } => self.exec_list_dir(workspace_root, path, *depth),
+                staged,
+                max_lines,
+            } => {
+                self.exec_git_diff(
+                    workspace_root,
+                    &call.call_id,
+                    path,
+                    *staged,
+                    *max_lines,
+                    Arc::new(on_stream_chunk),
+                    cancel_rx,
+                )
+                .await
+            }
+            ToolKind::RunVerify {
+                command,
+                cwd,
+                timeout_secs,
+            } => {
+                self.exec_run_verify(
+                    workspace_root,
+                    &call.call_id,
+                    command.as_deref(),
+                    cwd,
+                    timeout_secs.unwrap_or(self.default_timeout_secs),
+                    Arc::new(on_stream_chunk),
+                    cancel_rx,
+                )
+                .await
+            }
+            ToolKind::ListDir { path, depth } => {
+                let this = self.clone();
+                let ws = workspace_root.to_path_buf();
+                let path = path.clone();
+                let depth = *depth;
+                tokio::task::spawn_blocking(move || this.exec_list_dir(&ws, &path, depth))
+                    .await
+                    .unwrap_or_else(|e| {
+                        ToolExecutionOutcome::failed("list_dir task failed", e.to_string())
+                    })
+            }
             ToolKind::SearchFiles {
                 pattern,
                 path,
                 glob,
-            } => self.exec_search_files(workspace_root, pattern, path, glob.as_deref()),
+            } => {
+                let this = self.clone();
+                let ws = workspace_root.to_path_buf();
+                let pattern = pattern.clone();
+                let path = path.clone();
+                let glob = glob.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.exec_search_files(&ws, &pattern, &path, glob.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutcome::failed("search_files task failed", e.to_string())
+                })
+            }
             ToolKind::AttachFile { path } => self.exec_attach_file(workspace_root, path),
             ToolKind::SendFile { path, caption } => {
                 self.exec_send_file(session_id, workspace_root, path, caption.as_deref())
@@ -259,11 +384,15 @@ impl ToolExecutor {
         drop(tx);
 
         const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+        let shared_output = Arc::new(Mutex::new(String::new()));
+        let shared_output_collector = shared_output.clone();
         let on_chunk_reader = on_chunk.clone();
         let collector = tokio::spawn(async move {
-            let mut combined = String::new();
             let mut truncated = false;
             while let Some(chunk) = rx.recv().await {
+                let mut combined = shared_output_collector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if combined.len() < MAX_CAPTURED_OUTPUT_BYTES {
                     on_chunk_reader(chunk.clone());
                     let remaining = MAX_CAPTURED_OUTPUT_BYTES - combined.len();
@@ -284,9 +413,11 @@ impl ToolExecutor {
             if truncated {
                 let note = "\n... [command output exceeded 2 MiB capture limit; remaining output drained] ...\n";
                 on_chunk_reader(note.to_string());
+                let mut combined = shared_output_collector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 combined.push_str(note);
             }
-            combined
         });
 
         let timeout_dur = Duration::from_secs(timeout_secs.clamp(1, 3600));
@@ -328,12 +459,12 @@ impl ToolExecutor {
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
 
-        // Wait briefly for remaining buffered pipe output to flush
-        let mut combined_output = tokio::time::timeout(Duration::from_secs(2), collector)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
+        // Wait briefly for remaining buffered pipe output to flush; always preserve partial output
+        let _ = tokio::time::timeout(Duration::from_secs(2), collector).await;
+        let mut combined_output = shared_output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         if timed_out {
             let msg = format!(
@@ -402,6 +533,7 @@ impl ToolExecutor {
             Err(e) => return ToolExecutionOutcome::failed("Invalid path", e.to_string()),
         };
         const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+        const MAX_LINE_CHARS: usize = 2_000;
         if let Ok(meta) = std::fs::metadata(&resolved)
             && meta.len() > MAX_READ_FILE_BYTES
         {
@@ -414,15 +546,16 @@ impl ToolExecutor {
                 ),
             );
         }
-        let bytes = match std::fs::read(&resolved) {
-            Ok(b) => b,
-            Err(e) => {
-                return ToolExecutionOutcome::failed(
-                    format!("Could not read {path}"),
-                    format!("Failed to read {}: {e}", resolved.display()),
-                );
-            }
-        };
+        let (bytes, truncated_bytes) =
+            match read_file_bounded(&resolved, MAX_READ_FILE_BYTES as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    return ToolExecutionOutcome::failed(
+                        format!("Could not read {path}"),
+                        format!("Failed to read {}: {e}", resolved.display()),
+                    );
+                }
+            };
 
         if bytes.iter().take(4096).any(|b| *b == 0) {
             return ToolExecutionOutcome::failed(
@@ -436,16 +569,19 @@ impl ToolExecutor {
         }
 
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
+        let text_no_bom = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let lines: Vec<&str> = text_no_bom.lines().collect();
         let total = lines.len();
         let start = start_line.unwrap_or(1).max(1);
         let default_end = (start + 249).min(total.max(1));
         let end = end_line.unwrap_or(default_end).min(total);
 
+        let mut truncated_lines = 0usize;
         let mut out = if total == 0 {
             format!(
-                "File: {} (empty file, 0 lines)\n",
-                normalize_display_path(&resolved)
+                "File: {} (empty file, 0 lines, {} bytes)\n",
+                normalize_display_path(&resolved),
+                bytes.len()
             )
         } else if start > total || start > end {
             format!(
@@ -456,19 +592,40 @@ impl ToolExecutor {
                 total
             )
         } else {
+            let shown = end.saturating_sub(start) + 1;
+            let remaining_after = total.saturating_sub(end);
             format!(
-                "File: {} (lines {}-{} of {})\n",
+                "File: {} (lines {}-{} of {}, showing {} lines, {} remaining, {} bytes)\n",
                 normalize_display_path(&resolved),
                 start,
                 end,
-                total
+                total,
+                shown,
+                remaining_after,
+                bytes.len()
             )
         };
         if start <= total && start <= end {
             for (idx, line) in lines[start - 1..end].iter().enumerate() {
                 let line_num = start + idx;
-                out.push_str(&format!("{line_num:>5} | {line}\n"));
+                if line.chars().count() > MAX_LINE_CHARS {
+                    truncated_lines += 1;
+                    let clipped: String = line.chars().take(MAX_LINE_CHARS).collect();
+                    out.push_str(&format!(
+                        "{line_num:>5} | {clipped} ... [line truncated at {MAX_LINE_CHARS} chars]\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{line_num:>5} | {line}\n"));
+                }
             }
+        }
+        if truncated_lines > 0 {
+            out.push_str(&format!(
+                "[Note: {truncated_lines} long line(s) were capped at {MAX_LINE_CHARS} chars]\n"
+            ));
+        }
+        if truncated_bytes {
+            out.push_str("[Note: file read was capped at 10 MiB]\n");
         }
 
         ToolExecutionOutcome {
@@ -623,18 +780,26 @@ impl ToolExecutor {
             }
         };
 
-        // Detect original EOL style and normalize to LF for Windows CRLF-safe matching
-        let uses_crlf = original_text.contains("\r\n");
-        let norm_orig = original_text.replace("\r\n", "\n");
-        let norm_target = target.replace("\r\n", "\n");
+        // Preserve UTF-8 BOM and original EOL style while normalizing to LF for matching
+        let has_bom = original_text.starts_with('\u{feff}');
+        let body_orig = original_text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&original_text);
+        let uses_crlf = body_orig.contains("\r\n");
+        let norm_orig = body_orig.replace("\r\n", "\n");
+        let norm_target = target
+            .strip_prefix('\u{feff}')
+            .unwrap_or(target)
+            .replace("\r\n", "\n");
         let norm_replacement = replacement.replace("\r\n", "\n");
 
         let matches: Vec<_> = norm_orig.match_indices(&norm_target).collect();
         if matches.is_empty() {
+            let hint = find_nearby_line_hints(&norm_orig, &norm_target);
             return ToolExecutionOutcome::failed(
                 format!("Target not found in {path}"),
                 format!(
-                    "Exact target text was not found in {path}. Use read_file to inspect exact contents and retry."
+                    "Exact target text was not found in {path}. Use read_file to inspect exact contents and retry.{hint}"
                 ),
             );
         }
@@ -649,11 +814,14 @@ impl ToolExecutor {
         }
 
         let norm_updated = norm_orig.replacen(&norm_target, &norm_replacement, 1);
-        let final_text = if uses_crlf {
+        let mut final_text = if uses_crlf {
             norm_updated.replace('\n', "\r\n")
         } else {
             norm_updated.clone()
         };
+        if has_bom {
+            final_text.insert(0, '\u{feff}');
+        }
 
         if let Err(e) = std::fs::write(&resolved, final_text.as_bytes()) {
             return ToolExecutionOutcome::failed(format!("Failed to write {path}"), e.to_string());
@@ -717,6 +885,7 @@ impl ToolExecutor {
             .max_depth(Some(max_depth))
             .hidden(false)
             .git_ignore(true)
+            .filter_entry(|e| !is_pruned_dir_entry(e))
             .sort_by_file_path(|a, b| a.cmp(b))
             .build();
 
@@ -799,7 +968,10 @@ impl ToolExecutor {
         };
 
         let mut builder = WalkBuilder::new(&resolved);
-        builder.hidden(false).git_ignore(true);
+        builder
+            .hidden(false)
+            .git_ignore(true)
+            .filter_entry(|e| !is_pruned_dir_entry(e));
 
         if let Some(g) = glob.filter(|s| !s.trim().is_empty()) {
             let mut ov = OverrideBuilder::new(&resolved);
@@ -826,7 +998,7 @@ impl ToolExecutor {
             {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(p) else {
+            let Ok((bytes, _)) = read_file_bounded(p, 2 * 1024 * 1024) else {
                 continue;
             };
             if bytes.iter().take(1024).any(|b| *b == 0) {
@@ -985,6 +1157,325 @@ impl ToolExecutor {
             delivered_artifact: Some(artifact),
         }
     }
+
+    fn exec_multi_edit_file(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        workspace_root: &Path,
+        path: &str,
+        edits: &[FileEditPatch],
+    ) -> ToolExecutionOutcome {
+        if edits.is_empty() {
+            return ToolExecutionOutcome::failed(
+                "Empty edits list in multi_edit_file",
+                "multi_edit_file requires at least one {target, replacement} patch".to_string(),
+            );
+        }
+
+        let resolved = match resolve_workspace_path(workspace_root, path) {
+            Ok((p, _)) => p,
+            Err(e) => return ToolExecutionOutcome::failed("Invalid path", e.to_string()),
+        };
+
+        let original_bytes = match std::fs::read(&resolved) {
+            Ok(b) => b,
+            Err(e) => {
+                return ToolExecutionOutcome::failed(
+                    format!("Could not read {path}"),
+                    format!("Failed to read {}: {e}", resolved.display()),
+                );
+            }
+        };
+
+        let original_text = match String::from_utf8(original_bytes.clone()) {
+            Ok(s) => s,
+            Err(_) => {
+                return ToolExecutionOutcome::failed(
+                    "Non-UTF-8 file",
+                    format!("{path} is not valid UTF-8 and cannot be edited with multi_edit_file"),
+                );
+            }
+        };
+
+        let has_bom = original_text.starts_with('\u{feff}');
+        let body_orig = original_text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&original_text);
+        let uses_crlf = body_orig.contains("\r\n");
+        let norm_orig = body_orig.replace("\r\n", "\n");
+        let mut working = norm_orig.clone();
+
+        for (idx, patch) in edits.iter().enumerate() {
+            if patch.target.is_empty() {
+                return ToolExecutionOutcome::failed(
+                    format!("Empty target at edit #{}", idx + 1),
+                    "Each edit in multi_edit_file requires a non-empty target".to_string(),
+                );
+            }
+            let norm_target = patch
+                .target
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&patch.target)
+                .replace("\r\n", "\n");
+            let norm_replacement = patch.replacement.replace("\r\n", "\n");
+            let matches: Vec<_> = working.match_indices(&norm_target).collect();
+            if matches.is_empty() {
+                let hint = find_nearby_line_hints(&working, &norm_target);
+                return ToolExecutionOutcome::failed(
+                    format!("Edit #{} target not found in {path}", idx + 1),
+                    format!(
+                        "Edit #{} target text was not found in {path}. No edits were written.{hint}",
+                        idx + 1
+                    ),
+                );
+            }
+            if matches.len() > 1 {
+                return ToolExecutionOutcome::failed(
+                    format!(
+                        "Ambiguous edit #{} in {path} ({} matches)",
+                        idx + 1,
+                        matches.len()
+                    ),
+                    format!(
+                        "Edit #{} matched {} locations in {path}. Provide more surrounding context. No edits were written.",
+                        idx + 1,
+                        matches.len()
+                    ),
+                );
+            }
+            working = working.replacen(&norm_target, &norm_replacement, 1);
+        }
+
+        let mut final_text = if uses_crlf {
+            working.replace('\n', "\r\n")
+        } else {
+            working.clone()
+        };
+        if has_bom {
+            final_text.insert(0, '\u{feff}');
+        }
+
+        if let Err(e) = std::fs::write(&resolved, final_text.as_bytes()) {
+            return ToolExecutionOutcome::failed(format!("Failed to write {path}"), e.to_string());
+        }
+
+        let display_path = normalize_display_path(&resolved);
+        let (diff, added, removed) = build_unified_diff(&display_path, &norm_orig, &working);
+        let snapshot_id = self
+            .store
+            .create_snapshot(
+                session_id,
+                Some(call_id),
+                &display_path,
+                true,
+                Some(original_bytes),
+                added,
+                removed,
+                &diff,
+            )
+            .ok()
+            .map(|s| s.id);
+
+        ToolExecutionOutcome {
+            status: "succeeded".to_string(),
+            summary: format!(
+                "Applied {} edits to {path} (+{added}/-{removed})",
+                edits.len()
+            ),
+            output: format!(
+                "Applied {} edits to {display_path} (+{added}/-{removed})\n{diff}",
+                edits.len()
+            ),
+            exit_code: None,
+            log_path: None,
+            diff: Some(diff),
+            snapshot_id,
+            file_path: Some(display_path),
+            added_lines: added,
+            removed_lines: removed,
+            attach_path: None,
+            delivered_artifact: None,
+        }
+    }
+
+    fn exec_file_outline(
+        &self,
+        workspace_root: &Path,
+        path: &str,
+        max_items: Option<usize>,
+    ) -> ToolExecutionOutcome {
+        let resolved = match resolve_workspace_path(workspace_root, path) {
+            Ok((p, _)) => p,
+            Err(e) => return ToolExecutionOutcome::failed("Invalid path", e.to_string()),
+        };
+        let (bytes, _) = match read_file_bounded(&resolved, 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                return ToolExecutionOutcome::failed(
+                    format!("Could not read {path}"),
+                    format!("Failed to read {}: {e}", resolved.display()),
+                );
+            }
+        };
+        if bytes.iter().take(4096).any(|b| *b == 0) {
+            return ToolExecutionOutcome::failed(
+                format!("Binary file: {path}"),
+                format!("{} appears to be a binary file", resolved.display()),
+            );
+        }
+
+        let text = String::from_utf8_lossy(&bytes);
+        let text_no_bom = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let cap = max_items.unwrap_or(120).clamp(1, 500);
+        let outline_re = Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod|type|const|static|class|interface|function|def|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|interface|type))\b",
+        )
+        .expect("valid outline regex");
+
+        let mut items = Vec::new();
+        let mut total_lines = 0usize;
+        for (idx, line) in text_no_bom.lines().enumerate() {
+            total_lines = idx + 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            if outline_re.is_match(line)
+                || trimmed.starts_with("## ")
+                || trimmed.starts_with("### ")
+            {
+                let snippet: String = trimmed.chars().take(140).collect();
+                items.push(format!("{:>5} | {snippet}", idx + 1));
+                if items.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        let display = normalize_display_path(&resolved);
+        let mut out = format!(
+            "Outline: {display} ({} symbols, {total_lines} lines)\n",
+            items.len()
+        );
+        if items.is_empty() {
+            out.push_str("(no top-level symbols matched)\n");
+        } else {
+            out.push_str(&items.join("\n"));
+            out.push('\n');
+        }
+
+        ToolExecutionOutcome {
+            status: "succeeded".to_string(),
+            summary: format!("Outlined {path} ({} symbols)", items.len()),
+            output: out,
+            exit_code: None,
+            log_path: None,
+            diff: None,
+            snapshot_id: None,
+            file_path: Some(display),
+            added_lines: 0,
+            removed_lines: 0,
+            attach_path: None,
+            delivered_artifact: None,
+        }
+    }
+
+    async fn exec_git_status(
+        &self,
+        workspace_root: &Path,
+        call_id: &str,
+        path: &str,
+        on_chunk: Arc<dyn Fn(String) + Send + Sync>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> ToolExecutionOutcome {
+        self.exec_run_command(
+            workspace_root,
+            call_id,
+            "git status --short --branch",
+            path,
+            30,
+            on_chunk,
+            cancel_rx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_git_diff(
+        &self,
+        workspace_root: &Path,
+        call_id: &str,
+        path: &str,
+        staged: bool,
+        max_lines: Option<usize>,
+        on_chunk: Arc<dyn Fn(String) + Send + Sync>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> ToolExecutionOutcome {
+        let cmd = if staged {
+            "git diff --staged --no-color"
+        } else {
+            "git diff --no-color"
+        };
+        let mut outcome = self
+            .exec_run_command(workspace_root, call_id, cmd, path, 30, on_chunk, cancel_rx)
+            .await;
+        if let Some(limit) = max_lines {
+            let cap = limit.clamp(20, 2000);
+            let lines: Vec<&str> = outcome.output.lines().collect();
+            if lines.len() > cap {
+                let mut clipped = lines[..cap].join("\n");
+                clipped.push_str(&format!(
+                    "\n... [git_diff truncated at {cap} of {} lines] ...\n",
+                    lines.len()
+                ));
+                outcome.output = clipped;
+            }
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_run_verify(
+        &self,
+        workspace_root: &Path,
+        call_id: &str,
+        command: Option<&str>,
+        cwd: &str,
+        timeout_secs: u64,
+        on_chunk: Arc<dyn Fn(String) + Send + Sync>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> ToolExecutionOutcome {
+        let resolved_cwd = match resolve_workspace_path(workspace_root, cwd) {
+            Ok((p, _)) => p,
+            Err(e) => return ToolExecutionOutcome::failed("Invalid cwd", e.to_string()),
+        };
+        let verify_cmd = match command.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => c.to_string(),
+            None => match detect_verify_command(&resolved_cwd) {
+                Some(detected) => detected,
+                None => {
+                    return ToolExecutionOutcome::failed(
+                        "No verification command detected",
+                        format!(
+                            "Could not auto-detect a test/verify command in {}. Pass an explicit command to run_verify.",
+                            resolved_cwd.display()
+                        ),
+                    );
+                }
+            },
+        };
+        self.exec_run_command(
+            workspace_root,
+            call_id,
+            &verify_cmd,
+            cwd,
+            timeout_secs,
+            on_chunk,
+            cancel_rx,
+        )
+        .await
+    }
 }
 
 pub fn revert_snapshot(store: &Store, snapshot_id: &str) -> Result<String> {
@@ -1142,4 +1633,73 @@ pub fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect()
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
+
+fn is_pruned_dir_entry(entry: &ignore::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+        return false;
+    }
+    matches!(
+        entry.file_name().to_str(),
+        Some(".git" | "target" | "node_modules")
+    )
+}
+
+fn find_nearby_line_hints(content: &str, target: &str) -> String {
+    let anchor = target
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() >= 6)
+        .or_else(|| target.lines().map(str::trim).find(|l| !l.is_empty()));
+    let Some(anchor) = anchor else {
+        return String::new();
+    };
+    let anchor_lower = anchor.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().contains(&anchor_lower) {
+            let preview: String = trimmed.chars().take(100).collect();
+            hits.push(format!("line {}: {preview}", idx + 1));
+            if hits.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if hits.is_empty() {
+        String::new()
+    } else {
+        format!(" Nearby candidate lines: {}", hits.join(" | "))
+    }
+}
+
+fn detect_verify_command(dir: &Path) -> Option<String> {
+    if dir.join("Cargo.toml").is_file() {
+        return Some("cargo test --all-targets".to_string());
+    }
+    if dir.join("package.json").is_file() {
+        return Some("npm test".to_string());
+    }
+    if dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() {
+        return Some("pytest".to_string());
+    }
+    if dir.join("go.mod").is_file() {
+        return Some("go test ./...".to_string());
+    }
+    None
 }
