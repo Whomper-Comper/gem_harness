@@ -4,7 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#070708">
   <title>Antigravity</title>
+  <link id="dynamic-favicon" rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -424,6 +429,31 @@
         <button type="submit" class="flat-btn flat-btn-primary">Unlock</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Non-blocking hairline toast container -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- Floating Jump to Latest Pill -->
+  <button type="button" id="jump-latest-btn" class="jump-latest-pill hidden" title="Jump to latest message">
+    <span id="jump-latest-icon" aria-hidden="true"></span>
+    <span>Jump to latest</span>
+  </button>
+
+  <!-- Styled Dark Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="modal-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+    <h1 id="confirm-dialog-title" class="dialog-title">Confirm Action</h1>
+    <p id="confirm-dialog-message" class="dialog-desc"></p>
+    <div class="dialog-actions">
+      <button type="button" id="confirm-cancel-btn" class="flat-btn">Cancel</button>
+      <button type="button" id="confirm-ok-btn" class="flat-btn flat-btn-primary">Confirm</button>
+    </div>
+  </dialog>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <dialog id="command-palette-dialog" class="modal-dialog palette-dialog" closedby="any" aria-label="Command Palette">
+    <input type="text" id="palette-input" class="text-input palette-input" placeholder="Type a command or switch session…" autocomplete="off">
+    <div id="palette-list" class="palette-list scroller" role="listbox"></div>
   </dialog>
 
   <script type="module" src="/app.js"></script>

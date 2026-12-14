@@ -1,3 +1,6 @@
+import { iconHtml } from "./icons.js";
+import { highlightCode } from "./highlight.js";
+
 const state = {
   sessions: [],
   activeSessionId: null,
@@ -223,9 +226,9 @@ function renderMarkdownToHtml(md) {
   let text = normalized.replace(/(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g, (_, _fence, lang, code) => {
     const idx = codeBlocks.length;
     const cleanLang = escapeHtml(lang || "text");
-    const cleanCode = escapeHtml(code.replace(/\n$/, ""));
+    const highlighted = highlightCode(code.replace(/\n$/, ""), lang || "text");
     codeBlocks.push(
-      `<div class="code-fence" data-lang="${cleanLang}"><div class="code-fence-header"><span>${cleanLang}</span></div><pre><code>${cleanCode}</code></pre></div>`
+      `<div class="code-fence" data-lang="${cleanLang}"><div class="code-fence-header"><span>${cleanLang}</span></div><pre><code>${highlighted}</code></pre></div>`
     );
     return `\u0000CODEBLOCK_${idx}\u0000`;
   });
@@ -622,7 +625,7 @@ function renderSidebar() {
         await api(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
         await loadFullState();
       } catch (err) {
-        alert(err.message);
+        showToast(err.message, "error");
       }
     });
 
@@ -635,7 +638,7 @@ function renderSidebar() {
         await api(`/api/sessions/${encodeURIComponent(s.id)}/switch`, { method: "POST" });
         await loadFullState();
       } catch (err) {
-        alert(err.message);
+        showToast(err.message, "error");
       }
     });
 
@@ -1002,7 +1005,7 @@ function buildQuestionCardEl(question) {
       state.pendingQuestions.delete(question.call_id);
       renderTimeline();
     } catch (err) {
-      alert(err.message);
+      showToast(err.message, "error");
       skipBtn.disabled = false;
       submitBtn.disabled = false;
     }
@@ -1073,7 +1076,7 @@ function buildApprovalCardEl(approval) {
       state.pendingApprovals.delete(approval.call_id);
       renderTimeline();
     } catch (err) {
-      alert(err.message);
+      showToast(err.message, "error");
       approveBtn.disabled = false;
       denyBtn.disabled = false;
     }
@@ -1226,7 +1229,7 @@ async function handleRevertSnapshot(snapshotId) {
     await api(`/api/files/revert/${encodeURIComponent(snapshotId)}`, { method: "POST" });
     await loadFullState();
   } catch (err) {
-    alert(`Revert failed: ${err.message}`);
+    showToast(`Revert failed: ${err.message}`, "error");
   }
 }
 
@@ -1258,7 +1261,7 @@ async function uploadFiles(fileList) {
         renderStagedUploads();
       }
     } catch (err) {
-      alert(`Upload failed for ${file.name}: ${err.message}`);
+      showToast(`Upload failed for ${file.name}: ${err.message}`, "error");
     }
   }
 }
@@ -1601,7 +1604,7 @@ async function selectGeminiModel(modelQuery, reasoningLevel) {
     };
     renderTopAndComposerChrome();
   } catch (err) {
-    alert(`Model switch failed: ${err.message}`);
+    showToast(`Model switch failed: ${err.message}`, "error");
   }
 }
 
@@ -1832,7 +1835,7 @@ async function openRulesDialog() {
       els.rulesDialog.showModal();
     }
   } catch (err) {
-    alert(`Failed to load instructions: ${err.message}`);
+    showToast(`Failed to load instructions: ${err.message}`, "error");
   }
 }
 
@@ -2025,7 +2028,7 @@ async function toggleBrowserVisibility(showVisible) {
     state.browser = snap;
     renderTopAndComposerChrome();
   } catch (err) {
-    alert(`Failed to toggle browser mode: ${err.message}`);
+    showToast(`Failed to toggle browser mode: ${err.message}`, "error");
     renderTopAndComposerChrome();
   }
 }
@@ -2077,7 +2080,7 @@ els.quotaPlanSelect.addEventListener("change", async (e) => {
     });
     renderQuotaChrome();
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2086,7 +2089,7 @@ els.quotaResetBtn.addEventListener("click", async () => {
     state.quota = await api("/api/quota/reset", { method: "POST" });
     renderQuotaChrome();
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2101,7 +2104,143 @@ document.addEventListener("click", (e) => {
   }
 });
 
+function showToast(message, kind = "info", timeoutMs = 4500) {
+  const region = document.getElementById("toast-region");
+  if (!region) {
+    console.warn(`[toast:${kind}]`, message);
+    return;
+  }
+  const item = document.createElement("div");
+  item.className = `toast-item toast-${kind}`;
+  const text = document.createElement("span");
+  text.textContent = String(message || "");
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.innerHTML = iconHtml("close");
+  closeBtn.addEventListener("click", () => item.remove());
+  item.append(text, closeBtn);
+  region.appendChild(item);
+  if (timeoutMs > 0) {
+    setTimeout(() => item.remove(), timeoutMs);
+  }
+}
+
+function showConfirm(title, message) {
+  const dlg = document.getElementById("confirm-dialog");
+  const titleEl = document.getElementById("confirm-dialog-title");
+  const msgEl = document.getElementById("confirm-dialog-message");
+  const okBtn = document.getElementById("confirm-ok-btn");
+  const cancelBtn = document.getElementById("confirm-cancel-btn");
+  if (!dlg || !titleEl || !msgEl || !okBtn || !cancelBtn) {
+    return Promise.resolve(false);
+  }
+  titleEl.textContent = title || "Confirm";
+  msgEl.textContent = message || "";
+  return new Promise((resolve) => {
+    const cleanup = (val) => {
+      okBtn.removeEventListener("click", onOk);
+      cancelBtn.removeEventListener("click", onCancel);
+      dlg.removeEventListener("cancel", onCancel);
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    okBtn.addEventListener("click", onOk);
+    cancelBtn.addEventListener("click", onCancel);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.showModal();
+  });
+}
+
+function getPaletteItems() {
+  const items = [
+    { label: "New Conversation", hint: "Action", run: () => els.newSessionBtn?.click() },
+    { label: "Switch Workspace / Settings", hint: "Dialog", run: () => els.workspaceBtn?.click() },
+    { label: "Edit AGENTS.md Rules", hint: "Dialog", run: () => els.topbarRulesBtn?.click() },
+    { label: "Toggle Inspector Pane", hint: "View", run: () => els.toggleInspectorBtn?.click() },
+    { label: "Toggle Browser Visibility", hint: "Browser", run: () => els.browserPillBtn?.click() },
+    { label: "Toggle Sidebar", hint: "View", run: () => els.toggleSidebarBtn?.click() },
+  ];
+  for (const s of state.sessions || []) {
+    items.push({
+      label: `Session: ${s.title || s.id}`,
+      hint: s.id === state.activeSessionId ? "Active" : "Switch",
+      run: () => switchSession(s.id),
+    });
+  }
+  return items;
+}
+
+function openCommandPalette() {
+  const dlg = document.getElementById("command-palette-dialog");
+  const input = document.getElementById("palette-input");
+  const list = document.getElementById("palette-list");
+  if (!dlg || !input || !list) return;
+  let activeIdx = 0;
+  let filtered = getPaletteItems();
+  const render = () => {
+    list.innerHTML = "";
+    filtered.forEach((it, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `palette-item${idx === activeIdx ? " active" : ""}`;
+      btn.innerHTML = `<span>${escapeHtml(it.label)}</span><span class="palette-item-hint">${escapeHtml(it.hint)}</span>`;
+      btn.addEventListener("click", () => {
+        dlg.close();
+        it.run();
+      });
+      list.appendChild(btn);
+    });
+  };
+  input.value = "";
+  input.oninput = () => {
+    const q = input.value.trim().toLowerCase();
+    filtered = getPaletteItems().filter((it) => !q || it.label.toLowerCase().includes(q));
+    activeIdx = 0;
+    render();
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIdx = Math.min(filtered.length - 1, activeIdx + 1);
+      render();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIdx = Math.max(0, activeIdx - 1);
+      render();
+    } else if (e.key === "Enter" && filtered[activeIdx]) {
+      e.preventDefault();
+      dlg.close();
+      filtered[activeIdx].run();
+    }
+  };
+  render();
+  if (!dlg.open) dlg.showModal();
+  input.focus();
+}
+
+const jumpLatestBtn = document.getElementById("jump-latest-btn");
+const jumpLatestIcon = document.getElementById("jump-latest-icon");
+if (jumpLatestIcon) jumpLatestIcon.innerHTML = iconHtml("arrowDown");
+if (jumpLatestBtn && els.chatScroll) {
+  els.chatScroll.addEventListener("scroll", () => {
+    const dist = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight;
+    jumpLatestBtn.classList.toggle("hidden", dist < 160);
+  });
+  jumpLatestBtn.addEventListener("click", () => {
+    els.chatScroll.scrollTo({ top: els.chatScroll.scrollHeight, behavior: "smooth" });
+  });
+}
+
 document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openCommandPalette();
+    return;
+  }
   if (e.key === "Escape") {
     closeComposerPopovers();
   }
@@ -2239,7 +2378,7 @@ els.alertCheckBtn.addEventListener("click", async () => {
     state.browser = await api("/api/browser/refresh-health", { method: "POST" });
     renderTopAndComposerChrome();
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2248,7 +2387,7 @@ els.refreshBrowserBtn.addEventListener("click", async () => {
     state.browser = await api("/api/browser/refresh-health", { method: "POST" });
     renderTopAndComposerChrome();
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2259,7 +2398,7 @@ els.safetyModeSelect.addEventListener("change", async (e) => {
       body: JSON.stringify({ mode: e.target.value }),
     });
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2267,7 +2406,7 @@ els.stopAgentBtn.addEventListener("click", async () => {
   try {
     await api("/api/agent/stop", { method: "POST" });
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2292,7 +2431,7 @@ els.newSessionBtn.addEventListener("click", async () => {
     renderStagedUploads();
     await loadFullState();
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 
@@ -2384,7 +2523,7 @@ els.composerForm.addEventListener("submit", async (e) => {
     els.promptInput.value = prompt;
     state.stagedUploads = previousStaged;
     renderStagedUploads();
-    alert(err.message);
+    showToast(err.message, "error");
   }
 });
 

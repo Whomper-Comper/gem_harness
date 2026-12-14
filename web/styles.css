@@ -2017,3 +2017,136 @@ dialog.modal-wide {
   color: var(--text-primary);
 }
 
+/* Build 2: Toast notifications, Jump-to-Latest, Command Palette, Syntax Highlighting */
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 360px;
+  pointer-events: none;
+}
+
+.toast-item {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.toast-item.toast-error {
+  border-color: #4c2325;
+}
+
+.toast-item.toast-success {
+  border-color: #1f3d29;
+}
+
+.toast-close {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+
+.toast-close:hover {
+  color: var(--text-primary);
+}
+
+.jump-latest-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 132px;
+  transform: translateX(-50%);
+  z-index: 900;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.jump-latest-pill:hover {
+  background: var(--bg-pill-hover);
+  border-color: var(--border-focus);
+}
+
+.palette-dialog {
+  width: min(560px, 92vw);
+  padding: 10px;
+}
+
+.palette-input {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.palette-list {
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.palette-item:hover,
+.palette-item.active {
+  background: var(--bg-pill);
+  border-color: var(--border-subtle);
+}
+
+.palette-item-hint {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.tok-kw { color: #9eb7ff; }
+.tok-str { color: #8ad6a3; }
+.tok-com { color: #6d6d78; font-style: italic; }
+.tok-num { color: #e2b879; }
+.tok-key { color: #c4b5fd; }
+
+@keyframes ag-spin {
+  to { transform: rotate(360deg); }
+}
+
+.icon-spin {
+  animation: ag-spin 0.9s linear infinite;
+}
+

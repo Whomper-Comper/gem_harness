@@ -201,6 +201,9 @@ async fn serve_static(State(state): State<AppState>, headers: HeaderMap, uri: Ur
     if path.is_empty() {
         return serve_embedded_path("index.html");
     }
+    if path == "favicon.ico" {
+        return serve_embedded_path("assets/icon-32.png");
+    }
     serve_embedded_path(path)
 }
 
