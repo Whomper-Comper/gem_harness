@@ -849,3 +849,131 @@ async fn build4_discord_bridge_connect_rpc_and_callbacks_work() {
     assert!(seen[2].starts_with("POST /api/v1/claim-task "));
     assert!(seen[3].starts_with("POST /api/v1/complete-task "));
 }
+
+#[tokio::test]
+async fn build5_firefox_bidi_profile_container_and_mock_session_work() {
+    use futures_util::{SinkExt, StreamExt};
+    use gemini_harness::browser::backend::{BrowserBackend, eval_js};
+    use gemini_harness::browser::firefox_bidi::{
+        FirefoxBidiClient, HARNESS_CONTAINER_ID, HARNESS_CONTAINER_NAME, bidi_remote_value_to_json,
+        bootstrap_firefox_profile, build_firefox_launch_args,
+    };
+    use gemini_harness::config::{BrowserEngine, FirefoxContainerMode};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+
+    assert_eq!(
+        BrowserEngine::parse_str("firefox"),
+        Some(BrowserEngine::Firefox)
+    );
+    assert_eq!(
+        BrowserEngine::parse_str("chrome"),
+        Some(BrowserEngine::Chrome)
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig {
+        data_dir: tmp.path().join("data"),
+        browser_engine: BrowserEngine::Firefox,
+        ..Default::default()
+    };
+    assert!(cfg.resolved_profile_dir().ends_with("firefox-profile"));
+    cfg.account = Some("work".to_string());
+    assert!(cfg.resolved_profile_dir().ends_with("firefox-profile"));
+
+    // Profile bootstrap: low-RAM user.js + persistent Gemini Harness container
+    let prof = tmp.path().join("ff-prof");
+    bootstrap_firefox_profile(&prof, "work", FirefoxContainerMode::MultiAccount).unwrap();
+    let user_js = std::fs::read_to_string(prof.join("user.js")).unwrap();
+    assert!(user_js.contains("privacy.userContext.enabled"));
+    assert!(user_js.contains("dom.ipc.processCount"));
+    assert!(user_js.contains("browser.cache.disk.enable"));
+
+    let containers: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(prof.join("containers.json")).unwrap())
+            .unwrap();
+    let identities = containers["identities"].as_array().unwrap();
+    assert!(identities.iter().any(|i| {
+        i["userContextId"].as_u64() == Some(HARNESS_CONTAINER_ID)
+            && i["name"].as_str() == Some(HARNESS_CONTAINER_NAME)
+            && i["color"].as_str() == Some("purple")
+    }));
+    assert!(
+        identities
+            .iter()
+            .any(|i| { i["name"].as_str() == Some("Gemini Harness (work)") })
+    );
+
+    let args = build_firefox_launch_args(&prof, 9222, true, "https://gemini.google.com/app");
+    assert!(args.contains(&"-profile".to_string()));
+    assert!(args.contains(&"-no-remote".to_string()));
+    assert!(args.contains(&"--remote-debugging-port".to_string()));
+    assert!(args.contains(&"--headless".to_string()));
+
+    // RemoteValue decoding
+    let decoded = bidi_remote_value_to_json(&json!({
+        "type": "object",
+        "value": [
+            ["ok", { "type": "boolean", "value": true }],
+            ["items", { "type": "array", "value": [{ "type": "number", "value": 42 }] }]
+        ]
+    }));
+    assert_eq!(decoded["ok"], json!(true));
+    assert_eq!(decoded["items"][0], json!(42));
+
+    // Live WebSocket mock WebDriver BiDi handshake & commands
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut methods = Vec::new();
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let req: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap().to_string();
+            methods.push(method.clone());
+            let result = match method.as_str() {
+                "session.new" => json!({ "sessionId": "bidi-1", "capabilities": {} }),
+                "browsingContext.getTree" => json!({ "contexts": [{ "context": "tab-ctx-1" }] }),
+                "script.evaluate" => json!({
+                    "type": "success",
+                    "result": { "type": "string", "value": "hello-bidi" }
+                }),
+                _ => json!({}),
+            };
+            let resp = json!({ "type": "success", "id": id, "result": result });
+            ws.send(Message::Text(resp.to_string().into()))
+                .await
+                .unwrap();
+            if method == "browser.close" {
+                break;
+            }
+        }
+        methods
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/session");
+    let client = FirefoxBidiClient::connect(
+        &ws_url,
+        FirefoxContainerMode::PersistentContainer,
+        Some("https://gemini.google.com/app"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.engine_name(), "firefox");
+    assert_eq!(client.context_id(), "tab-ctx-1");
+    let val: String = eval_js(&client, "'hello-bidi'").await.unwrap();
+    assert_eq!(val, "hello-bidi");
+    client.dispatch_enter().await.unwrap();
+    client.close_browser().await;
+
+    let methods = server.await.unwrap();
+    assert!(methods.contains(&"session.new".to_string()));
+    assert!(methods.contains(&"session.subscribe".to_string()));
+    assert!(methods.contains(&"browsingContext.getTree".to_string()));
+    assert!(methods.contains(&"browsingContext.navigate".to_string()));
+    assert!(methods.contains(&"script.evaluate".to_string()));
+    assert!(methods.contains(&"input.performActions".to_string()));
+    assert!(methods.contains(&"browser.close".to_string()));
+}

@@ -40,8 +40,12 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
-    /// Path to Chrome/Edge executable
+    /// Browser engine to use (chrome or firefox)
     #[arg(long)]
+    browser: Option<String>,
+
+    /// Path to Chrome/Edge/Firefox executable
+    #[arg(long, alias = "browser-path")]
     chrome: Option<PathBuf>,
 
     /// Custom Chrome persistent user-data-dir
@@ -109,6 +113,7 @@ async fn main() -> Result<()> {
     };
 
     let explicit_workspace = cli.workspace.is_some();
+    let cli_browser_path = cli.chrome.clone();
     let mut config = HarnessConfig::load_with_overrides(
         cli.workspace,
         cli.port,
@@ -122,6 +127,11 @@ async fn main() -> Result<()> {
         cli.no_browser,
         cli.allow_self_edit,
     )?;
+    if let Some(ref b) = cli.browser
+        && let Some(engine) = gemini_harness::config::BrowserEngine::parse_str(b)
+    {
+        config.browser_engine = engine;
+    }
     config.ensure_dirs()?;
     let swept = sweep_stale_tmp_payloads(&config.data_dir, Duration::from_secs(600));
     if swept > 0 {
@@ -175,18 +185,29 @@ async fn main() -> Result<()> {
         None => store.create_session("New Agent Chat", &ws_display)?,
     };
 
+    let browser_binary = if config.browser_engine == gemini_harness::config::BrowserEngine::Firefox
+    {
+        cli_browser_path
+            .or_else(|| config.firefox_path.clone())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"))
+    } else {
+        config.chrome_path.clone().unwrap_or_else(|| {
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        })
+    };
     let chrome_path = config
         .chrome_path
         .clone()
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
     let selectors = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir);
     let browser = BrowserManager::new(
-        chrome_path.clone(),
+        browser_binary,
         config.resolved_profile_dir(),
         config.gemini_url.clone(),
         selectors,
         config.headless,
-    );
+    )
+    .with_engine(config.browser_engine, config.firefox_container_mode);
     browser.set_account_name(config.active_account_name()).await;
 
     let executor = ToolExecutor::new(

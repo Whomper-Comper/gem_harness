@@ -20,6 +20,40 @@ pub enum SafetyMode {
     Dangerous,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserEngine {
+    #[default]
+    Chrome,
+    Firefox,
+}
+
+impl BrowserEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" | "edge" | "cdp" => Some(Self::Chrome),
+            "firefox" | "gecko" | "bidi" => Some(Self::Firefox),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FirefoxContainerMode {
+    #[default]
+    PersistentContainer,
+    EphemeralBidi,
+    MultiAccount,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarnessConfig {
@@ -43,6 +77,9 @@ pub struct HarnessConfig {
     pub allow_self_edit: bool,
     pub max_instruction_chars: usize,
     pub default_reasoning: String,
+    pub browser_engine: BrowserEngine,
+    pub firefox_path: Option<PathBuf>,
+    pub firefox_container_mode: FirefoxContainerMode,
     pub discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig,
 }
 
@@ -71,6 +108,9 @@ impl Default for HarnessConfig {
             allow_self_edit: false,
             max_instruction_chars: 24_000,
             default_reasoning: "medium".to_string(),
+            browser_engine: BrowserEngine::Chrome,
+            firefox_path: detect_firefox_path(),
+            firefox_container_mode: FirefoxContainerMode::PersistentContainer,
             discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig::default(),
         }
     }
@@ -97,6 +137,9 @@ struct PartialFileConfig {
     allow_self_edit: Option<bool>,
     max_instruction_chars: Option<usize>,
     default_reasoning: Option<String>,
+    browser_engine: Option<BrowserEngine>,
+    firefox_path: Option<PathBuf>,
+    firefox_container_mode: Option<FirefoxContainerMode>,
     discord_bridge: Option<crate::integrations::discord_bridge::DiscordBridgeConfig>,
 }
 
@@ -259,12 +302,24 @@ impl HarnessConfig {
         if let Some(v) = p.default_reasoning {
             self.default_reasoning = v;
         }
+        if let Some(v) = p.browser_engine {
+            self.browser_engine = v;
+        }
+        if let Some(v) = p.firefox_path {
+            self.firefox_path = Some(v);
+        }
+        if let Some(v) = p.firefox_container_mode {
+            self.firefox_container_mode = v;
+        }
         if let Some(v) = p.discord_bridge {
             self.discord_bridge = v;
         }
     }
 
     fn browser_profile_key(&self) -> String {
+        if self.browser_engine == BrowserEngine::Firefox {
+            return "firefox-profile".to_string();
+        }
         match self.chrome_path.as_ref() {
             Some(p) => {
                 let lower = p.to_string_lossy().to_ascii_lowercase();
@@ -441,6 +496,63 @@ pub fn detect_browser_path() -> Option<PathBuf> {
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/usr/bin/microsoft-edge",
+        ];
+        for c in candidates {
+            let p = PathBuf::from(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+pub fn detect_firefox_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = vec![
+            PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
+            PathBuf::from(r"C:\Program Files\Firefox Developer Edition\firefox.exe"),
+            PathBuf::from(r"C:\Program Files\Firefox Nightly\firefox.exe"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Mozilla Firefox")
+                    .join("firefox.exe"),
+            );
+        }
+        for path in candidates {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Firefox.app/Contents/MacOS/firefox",
+            "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+            "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+        ];
+        for c in candidates {
+            let p = PathBuf::from(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates = [
+            "/usr/bin/firefox",
+            "/usr/bin/firefox-esr",
+            "/snap/bin/firefox",
         ];
         for c in candidates {
             let p = PathBuf::from(c);
