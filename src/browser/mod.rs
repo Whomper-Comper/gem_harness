@@ -37,6 +37,16 @@ pub enum BrowserStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoogleAccountIdentity {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserSnapshot {
     pub headless: bool,
@@ -49,6 +59,12 @@ pub struct BrowserSnapshot {
     pub account_name: String,
     #[serde(default = "default_engine_name")]
     pub engine: String,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub account_display_name: Option<String>,
+    #[serde(default)]
+    pub account_avatar_url: Option<String>,
 }
 
 fn default_account_name() -> String {
@@ -105,6 +121,33 @@ struct BridgeState {
     user_query_count: usize,
     #[serde(default)]
     active_model: String,
+    #[serde(default)]
+    account_email: Option<String>,
+    #[serde(default)]
+    account_display_name: Option<String>,
+    #[serde(default)]
+    account_avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawUsageProgressBar {
+    label: String,
+    pct: u8,
+    #[serde(default)]
+    context_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawUsageLimitsResult {
+    available: bool,
+    #[serde(default)]
+    raw_text: String,
+    #[serde(default)]
+    progress_bars: Vec<RawUsageProgressBar>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +181,7 @@ struct BrowserInner {
     chrome_path: PathBuf,
     profile_dir: PathBuf,
     account_name: String,
+    account_identity: GoogleAccountIdentity,
     default_url: String,
     selectors: SelectorsConfig,
     headless: bool,
@@ -172,6 +216,7 @@ impl BrowserManager {
                 chrome_path,
                 profile_dir,
                 account_name: default_account_name(),
+                account_identity: GoogleAccountIdentity::default(),
                 default_url: default_url.clone(),
                 selectors,
                 headless,
@@ -223,6 +268,7 @@ impl BrowserManager {
                 account_name
             };
             g.profile_dir = profile_dir;
+            g.account_identity = GoogleAccountIdentity::default();
             g.cached_models.clear();
             g.active_model = "Gemini Web".to_string();
         }
@@ -243,6 +289,9 @@ impl BrowserManager {
             active_model: g.active_model.clone(),
             account_name: g.account_name.clone(),
             engine: g.engine.as_str().to_string(),
+            account_email: g.account_identity.email.clone(),
+            account_display_name: g.account_identity.display_name.clone(),
+            account_avatar_url: g.account_identity.avatar_url.clone(),
         }
     }
 
@@ -948,6 +997,64 @@ impl BrowserManager {
         Ok(())
     }
 
+    /// Reads live quota / usage limits directly from Gemini Web's Settings -> Usage Limits view.
+    pub async fn read_live_quota(&self) -> Result<crate::quota::LiveQuotaSnapshot> {
+        let mut g = self.inner.lock().await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        if g.backend.is_none() {
+            return Ok(crate::quota::LiveQuotaSnapshot {
+                source: "unavailable".to_string(),
+                error: Some("Browser is not connected to gemini.google.com".to_string()),
+                ..Default::default()
+            });
+        }
+        if let Err(e) = Self::ensure_bridge_inner(&g).await {
+            if is_cdp_closed_err(&e) {
+                Self::force_reattach_backend_inner(&mut g).await?;
+                Self::ensure_bridge_inner(&g).await?;
+            } else {
+                return Err(e);
+            }
+        }
+        let backend = g.backend.as_deref().unwrap();
+        let raw: RawUsageLimitsResult = eval_js(
+            backend,
+            "window.__geminiHarnessBridge.readUsageLimitsPage()",
+        )
+        .await?;
+        let now = chrono::Utc::now().to_rfc3339();
+        if !raw.available {
+            return Ok(crate::quota::LiveQuotaSnapshot {
+                source: "unavailable".to_string(),
+                fetched_at: Some(now),
+                error: raw.error,
+                ..Default::default()
+            });
+        }
+        let mut snap = crate::quota::parse_quota_page_text(&raw.raw_text, &now);
+        // Incorporate any structured ARIA progress bars if text parsing missed percentages
+        if snap.entries.is_empty() && !raw.progress_bars.is_empty() {
+            for bar in raw.progress_bars {
+                let tier = crate::quota::normalize_model_tier(&bar.label).to_string();
+                snap.entries.push(crate::quota::LiveQuotaEntry {
+                    label: bar.label,
+                    tier,
+                    status_text: format!("{}% used", bar.pct),
+                    remaining_pct: Some(100u8.saturating_sub(bar.pct)),
+                    used_pct: Some(bar.pct),
+                    reset_text: None,
+                    detail: if bar.context_text.is_empty() {
+                        None
+                    } else {
+                        Some(bar.context_text)
+                    },
+                });
+            }
+            snap.source = "live_quota_page".to_string();
+        }
+        Ok(snap)
+    }
+
     async fn ensure_bridge_inner(g: &BrowserInner) -> Result<()> {
         let backend = g
             .backend
@@ -1129,6 +1236,15 @@ impl BrowserManager {
         }
         if !state.active_model.trim().is_empty() {
             g.active_model = state.active_model;
+        }
+        if let Some(email) = state.account_email.filter(|s| !s.trim().is_empty()) {
+            g.account_identity.email = Some(email);
+        }
+        if let Some(name) = state.account_display_name.filter(|s| !s.trim().is_empty()) {
+            g.account_identity.display_name = Some(name);
+        }
+        if let Some(avatar) = state.account_avatar_url.filter(|s| !s.trim().is_empty()) {
+            g.account_identity.avatar_url = Some(avatar);
         }
         g.status = if state.needs_login {
             BrowserStatus::NeedsLogin

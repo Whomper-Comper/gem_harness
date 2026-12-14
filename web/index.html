@@ -56,8 +56,10 @@
             <span id="topbar-rules-label">Rules (0)</span>
           </button>
 
-          <button type="button" id="browser-pill-btn" class="browser-pill" title="Click to toggle Show / Hide Chrome window">
+          <button type="button" id="browser-pill-btn" class="browser-pill" title="Click to toggle Show / Hide browser window">
             <span id="browser-dot" class="status-dot dot-muted" aria-hidden="true"></span>
+            <img id="browser-account-avatar" class="account-avatar-mini hidden" alt="" referrerpolicy="no-referrer">
+            <span id="browser-account-initial" class="account-initial-mini hidden" aria-hidden="true"></span>
             <span id="browser-status-text">Headless</span>
           </button>
 
@@ -242,23 +244,24 @@
 
                 <!-- 3. Quota Meter Pill + Upward Popover -->
                 <div class="popover-anchor">
-                  <button type="button" id="quota-pill-btn" class="toolbar-chip quota-chip" title="View rolling 3h / 24h Gemini usage &amp; plan limits" aria-haspopup="true" aria-expanded="false">
+                  <button type="button" id="quota-pill-btn" class="toolbar-chip quota-chip" title="View live Gemini Usage Limits &amp; observed activity" aria-haspopup="true" aria-expanded="false">
                     <span id="quota-pill-dot" class="status-dot dot-ready" aria-hidden="true"></span>
-                    <span id="quota-pill-label" class="mono">Pro 0/50</span>
+                    <span id="quota-pill-label" class="mono">Quota</span>
                   </button>
-                  <div id="quota-popover" class="upward-popover quota-popover hidden" role="dialog" aria-label="Gemini quota tracker">
+                  <div id="quota-popover" class="upward-popover quota-popover hidden" role="dialog" aria-label="Gemini live usage limits">
                     <div class="popover-head">
-                      <span>Quota &amp; Cooldowns</span>
-                      <select id="quota-plan-select" class="toolbar-select" aria-label="Gemini plan preset">
-                        <option value="free">Free</option>
-                        <option value="ai_pro">AI Pro</option>
-                        <option value="ai_ultra">AI Ultra</option>
-                      </select>
+                      <div class="quota-head-title">
+                        <span>Gemini Usage Limits</span>
+                        <span id="quota-plan-badge" class="quota-plan-badge mono">Live</span>
+                      </div>
+                      <button type="button" id="quota-refresh-btn" class="flat-btn flat-btn-xs" title="Read live usage limits from Gemini Settings">Sync</button>
                     </div>
+                    <div id="quota-live-list" class="quota-tiers-list"></div>
                     <div id="quota-tiers-list" class="quota-tiers-list"></div>
                     <div id="quota-session-stats" class="quota-session-box mono"></div>
                     <div class="popover-foot">
-                      <button type="button" id="quota-reset-btn" class="flat-btn flat-btn-xs">Reset Counters</button>
+                      <span id="quota-synced-at" class="quota-sync-meta mono"></span>
+                      <button type="button" id="quota-reset-btn" class="flat-btn flat-btn-xs">Reset Local</button>
                     </div>
                   </div>
                 </div>
@@ -367,6 +370,7 @@
 
       <div class="dialog-section">
         <div class="field-label">Google Account Profile</div>
+        <div id="active-account-card" class="active-account-card hidden"></div>
         <div id="account-pills-list" class="account-pills-row"></div>
         <div class="inline-field-row" style="margin-top:8px;">
           <input type="text" id="new-account-input" class="text-input mono" placeholder="New or saved account name (e.g. work, alt)">

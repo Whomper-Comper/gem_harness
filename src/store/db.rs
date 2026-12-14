@@ -1,5 +1,6 @@
+use crate::browser::GoogleAccountIdentity;
 use crate::quota::{
-    QuotaLimits, QuotaSummary, SessionQuotaStats, TierQuotaStatus, calc_pct, estimate_tokens,
+    LiveQuotaSnapshot, QuotaSummary, SessionQuotaStats, TierQuotaStatus, estimate_tokens,
     tier_display_label,
 };
 use anyhow::{Context, Result};
@@ -881,18 +882,56 @@ impl Store {
         Ok(val)
     }
 
-    pub fn get_quota_limits(&self) -> QuotaLimits {
-        if let Ok(Some(raw)) = self.get_app_setting("quota_limits")
-            && let Ok(parsed) = serde_json::from_str::<QuotaLimits>(&raw)
+    pub fn get_live_quota(&self, account_name: &str) -> Option<LiveQuotaSnapshot> {
+        let key = format!("live_quota:{account_name}");
+        if let Ok(Some(raw)) = self.get_app_setting(&key)
+            && let Ok(parsed) = serde_json::from_str::<LiveQuotaSnapshot>(&raw)
         {
-            return parsed;
+            return Some(parsed);
         }
-        QuotaLimits::default()
+        None
     }
 
-    pub fn save_quota_limits(&self, limits: &QuotaLimits) -> Result<()> {
-        let raw = serde_json::to_string(limits)?;
-        self.set_app_setting("quota_limits", &raw)
+    pub fn save_live_quota(&self, account_name: &str, snap: &LiveQuotaSnapshot) -> Result<()> {
+        let key = format!("live_quota:{account_name}");
+        let raw = serde_json::to_string(snap)?;
+        self.set_app_setting(&key, &raw)
+    }
+
+    pub fn get_account_identity(&self, account_name: &str) -> Option<GoogleAccountIdentity> {
+        let key = format!("account_identity:{account_name}");
+        if let Ok(Some(raw)) = self.get_app_setting(&key)
+            && let Ok(parsed) = serde_json::from_str::<GoogleAccountIdentity>(&raw)
+        {
+            return Some(parsed);
+        }
+        None
+    }
+
+    pub fn save_account_identity(
+        &self,
+        account_name: &str,
+        identity: &GoogleAccountIdentity,
+    ) -> Result<()> {
+        if identity.email.is_none()
+            && identity.display_name.is_none()
+            && identity.avatar_url.is_none()
+        {
+            return Ok(());
+        }
+        let mut merged = self.get_account_identity(account_name).unwrap_or_default();
+        if identity.email.is_some() {
+            merged.email = identity.email.clone();
+        }
+        if identity.display_name.is_some() {
+            merged.display_name = identity.display_name.clone();
+        }
+        if identity.avatar_url.is_some() {
+            merged.avatar_url = identity.avatar_url.clone();
+        }
+        let key = format!("account_identity:{account_name}");
+        let raw = serde_json::to_string(&merged)?;
+        self.set_app_setting(&key, &raw)
     }
 
     pub fn record_quota_event(
@@ -960,7 +999,16 @@ impl Store {
         active_session_id: Option<&str>,
         active_tier: &str,
     ) -> Result<QuotaSummary> {
-        let limits = self.get_quota_limits();
+        self.get_quota_summary_for_account(active_session_id, active_tier, "default")
+    }
+
+    pub fn get_quota_summary_for_account(
+        &self,
+        active_session_id: Option<&str>,
+        active_tier: &str,
+        account_name: &str,
+    ) -> Result<QuotaSummary> {
+        let live = self.get_live_quota(account_name);
         let now = Utc::now();
         let since_3h = (now - Duration::hours(3)).to_rfc3339();
         let since_24h = (now - Duration::hours(24)).to_rfc3339();
@@ -998,18 +1046,21 @@ impl Store {
                 .optional()
                 .unwrap_or(None);
 
-            let lim = limits.limit_for(tier);
             let u3 = used_3h.max(0) as u32;
             let u24 = used_24h.max(0) as u32;
+            let live_used_pct = live
+                .as_ref()
+                .and_then(|l| l.entries.iter().find(|e| e.tier == tier))
+                .and_then(|e| e.used_pct);
             tiers.push(TierQuotaStatus {
                 tier: tier.to_string(),
                 label: tier_display_label(tier).to_string(),
                 used_3h: u3,
-                limit_3h: lim.per_3h,
                 used_24h: u24,
-                limit_24h: lim.per_24h,
-                pct_3h: calc_pct(u3, lim.per_3h),
-                pct_24h: calc_pct(u24, lim.per_24h),
+                limit_3h: None,
+                limit_24h: None,
+                pct_3h: live_used_pct,
+                pct_24h: None,
                 cooldown_until: cd.as_ref().map(|x| x.0.clone()),
                 cooldown_reason: cd.and_then(|x| x.1),
             });
@@ -1048,10 +1099,20 @@ impl Store {
             };
         }
 
+        let has_live = live.as_ref().is_some_and(|l| l.source == "live_quota_page");
+        let plan = live
+            .as_ref()
+            .and_then(|l| l.plan_label.clone())
+            .unwrap_or_else(|| "Gemini Web".to_string());
         Ok(QuotaSummary {
-            plan: limits.plan,
-            warn_threshold_pct: limits.warn_threshold_pct,
+            source: if has_live {
+                "live_quota_page".to_string()
+            } else {
+                "observed_only".to_string()
+            },
+            plan,
             active_tier: active_tier.to_string(),
+            live,
             tiers,
             session: session_stats,
         })

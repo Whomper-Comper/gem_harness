@@ -1,5 +1,5 @@
 (() => {
-  const BRIDGE_VERSION = 2;
+  const BRIDGE_VERSION = 3;
   if (window.__geminiHarnessBridge && window.__geminiHarnessBridge.__version === BRIDGE_VERSION) {
     return true;
   }
@@ -312,6 +312,76 @@
       .filter(Boolean);
   }
 
+  function readGoogleAccountInfo() {
+    const out = { email: null, displayName: null, avatarUrl: null };
+    const acctSelectors = [
+      "a[aria-label*='Google Account' i]",
+      "button[aria-label*='Google Account' i]",
+      "a[aria-label*='Conta do Google' i]",
+      "button[aria-label*='Conta do Google' i]",
+      "a.gb_B",
+      "a.gb_A",
+      "[data-ogsr-up] a[aria-label]",
+      "header a[href*='SignOutOptions']",
+      "header button[aria-label*='@']",
+      "header a[aria-label*='@']",
+    ];
+    let trigger = null;
+    for (const sel of acctSelectors) {
+      try {
+        const candidates = Array.from(document.querySelectorAll(sel));
+        for (const el of candidates) {
+          if (isVisible(el)) {
+            trigger = el;
+            break;
+          }
+        }
+        if (trigger) break;
+      } catch (_) {}
+    }
+    if (trigger) {
+      const label = (trigger.getAttribute("aria-label") || trigger.getAttribute("title") || "").trim();
+      const emailMatch = label.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      if (emailMatch) out.email = emailMatch[0];
+      const lines = label
+        .replace(/^Google Account:\s*/i, "")
+        .replace(/^Conta do Google:\s*/i, "")
+        .split(/[\n\r]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (lines.length > 0) {
+        let nameCandidate = lines[0].replace(/\s*\([^)]*@[^)]*\)\s*$/, "").trim();
+        if (nameCandidate && nameCandidate !== out.email) {
+          out.displayName = nameCandidate;
+        }
+      }
+      const img = trigger.querySelector("img");
+      if (img) {
+        const src = (img.currentSrc || img.getAttribute("src") || "").trim();
+        if (src && /^https?:\/\//i.test(src)) {
+          out.avatarUrl = src;
+        }
+      }
+    }
+    if (!out.avatarUrl) {
+      try {
+        const imgs = Array.from(document.querySelectorAll("img[src*='googleusercontent.com']"));
+        for (const img of imgs) {
+          if (!isVisible(img)) continue;
+          const r = img.getBoundingClientRect();
+          if (r.width >= 20 && r.width <= 64 && Math.abs(r.width - r.height) <= 6) {
+            const src = (img.currentSrc || img.getAttribute("src") || "").trim();
+            if (src && /^https?:\/\//i.test(src)) {
+              out.avatarUrl = src;
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
   function readActiveModelLabel() {
     const labelEl = firstMatch(S.model_picker_active_label, document, true);
     if (labelEl) {
@@ -410,6 +480,7 @@
         }
       }
 
+      const acct = readGoogleAccountInfo();
       return {
         url,
         ready: Boolean(composer) && !needsLogin && !rateLimited,
@@ -420,6 +491,9 @@
         responseCount: responses.length,
         userQueryCount: userQueries.length,
         activeModel: readActiveModelLabel(),
+        accountEmail: acct.email,
+        accountDisplayName: acct.displayName,
+        accountAvatarUrl: acct.avatarUrl,
       };
     },
 
@@ -719,6 +793,139 @@
         matched: q ? matched : true,
         activeModel: readActiveModelLabel() || "Gemini Web",
         reasoningLevel: rLevel || null,
+      };
+    },
+
+    async readUsageLimitsPage() {
+      const findVisibleByText = (selectors, regex) => {
+        for (const sel of selectors) {
+          try {
+            const nodes = Array.from(document.querySelectorAll(sel));
+            for (const el of nodes) {
+              if (!isVisible(el)) continue;
+              const txt = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || "")).trim();
+              if (regex.test(txt)) return el;
+            }
+          } catch (_) {}
+        }
+        return null;
+      };
+
+      const findUsageContainer = () => {
+        const dialogSels = [
+          "[role='dialog']",
+          "mat-dialog-container",
+          ".cdk-overlay-pane",
+          "main",
+        ];
+        for (const sel of dialogSels) {
+          try {
+            const nodes = Array.from(document.querySelectorAll(sel));
+            for (const el of nodes) {
+              if (!isVisible(el)) continue;
+              const txt = (el.innerText || "").trim();
+              if (/usage\s*limits?|limites\s*de\s*uso|quota|prompts?\s+remaining|resets?\s+in/i.test(txt)) {
+                if (sel !== "main" || /usage\s*limits?|limites\s*de\s*uso/i.test(txt)) {
+                  return el;
+                }
+              }
+            }
+          } catch (_) {}
+        }
+        return null;
+      };
+
+      let openedOverlay = false;
+      let container = findUsageContainer();
+
+      if (!container) {
+        // Try opening Gemini's Settings & help menu -> Usage limits
+        const settingsBtn = findVisibleByText(
+          [
+            "button[aria-label*='Settings' i]",
+            "[data-test-id*='settings' i]",
+            "button[aria-label*='Configura' i]",
+            "aside button",
+            "nav button",
+            "button",
+          ],
+          /settings\s*&?\s*help|^settings$|configura/i
+        );
+        if (settingsBtn) {
+          settingsBtn.click();
+          openedOverlay = true;
+          await new Promise((r) => setTimeout(r, 450));
+          const usageMenuItem = findVisibleByText(
+            [
+              "[role='menuitem']",
+              ".mat-mdc-menu-panel button",
+              ".mat-mdc-menu-panel a",
+              ".cdk-overlay-pane button",
+              ".cdk-overlay-pane a",
+              "a[href*='usage' i]",
+              "a[href*='limit' i]",
+            ],
+            /usage\s*limits?|usage|limites\s*de\s*uso|quota|limits?/i
+          );
+          if (usageMenuItem) {
+            usageMenuItem.click();
+            const deadline = Date.now() + 2600;
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 150));
+              container = findUsageContainer();
+              if (container) break;
+            }
+          }
+        }
+      }
+
+      if (!container) {
+        if (openedOverlay) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+        }
+        return {
+          available: false,
+          rawText: "",
+          progressBars: [],
+          error: "Gemini Settings -> Usage Limits view not found on current page.",
+        };
+      }
+
+      const rawText = (container.innerText || "").trim();
+      const progressBars = [];
+      try {
+        const bars = Array.from(container.querySelectorAll("[role='progressbar'], mat-progress-bar, progress"));
+        for (const bar of bars) {
+          const nowAttr = bar.getAttribute("aria-valuenow") || bar.getAttribute("value");
+          const maxAttr = bar.getAttribute("aria-valuemax") || bar.getAttribute("max") || "100";
+          const ariaLabel = (bar.getAttribute("aria-label") || "").trim();
+          const parentText = ((bar.closest("section, article, li, div") || {}).innerText || "").trim();
+          const nowVal = nowAttr !== null ? Number(nowAttr) : NaN;
+          const maxVal = Number(maxAttr) || 100;
+          if (!Number.isNaN(nowVal) && maxVal > 0) {
+            progressBars.push({
+              label: ariaLabel || parentText.split("\n")[0] || "Usage",
+              pct: Math.max(0, Math.min(100, Math.round((nowVal / maxVal) * 100))),
+              contextText: parentText.slice(0, 240),
+            });
+          }
+        }
+      } catch (_) {}
+
+      if (openedOverlay) {
+        const closeBtn = findVisibleByText(
+          ["button[aria-label*='Close' i]", "button[aria-label*='Fechar' i]", "[role='dialog'] button"],
+          /^close$|^fechar$|^done$/i
+        );
+        if (closeBtn) closeBtn.click();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      }
+
+      return {
+        available: true,
+        rawText,
+        progressBars,
+        error: null,
       };
     },
   };

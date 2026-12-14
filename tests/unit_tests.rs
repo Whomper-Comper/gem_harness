@@ -977,3 +977,64 @@ async fn build5_firefox_bidi_profile_container_and_mock_session_work() {
     assert!(methods.contains(&"input.performActions".to_string()));
     assert!(methods.contains(&"browser.close".to_string()));
 }
+
+#[test]
+fn build6_optimized_prompt_live_quota_and_account_identity_cache_work() {
+    use gemini_harness::browser::GoogleAccountIdentity;
+    use gemini_harness::protocol::{build_bootstrap_prompt, build_drift_reminder};
+    use gemini_harness::quota::parse_quota_page_text;
+
+    let tmp = TempDir::new().unwrap();
+    let prompt = build_bootstrap_prompt(tmp.path(), "Refactor modules");
+    assert!(prompt.contains("Parallel & multi-command batching"));
+    assert!(prompt.contains("multiple run_command calls"));
+    let drift = build_drift_reminder();
+    assert!(drift.contains("batch all independent tool calls and multiple commands"));
+
+    // Store live quota scraped from Gemini Settings -> Usage Limits without guessed caps
+    let store = Store::open(&tmp.path().join("harness.db")).unwrap();
+    let obs_only = store
+        .get_quota_summary_for_account(None, "pro", "work")
+        .unwrap();
+    assert_eq!(obs_only.source, "observed_only");
+    assert!(
+        obs_only
+            .tiers
+            .iter()
+            .all(|t| t.limit_3h.is_none() && t.limit_24h.is_none())
+    );
+
+    let live_snap = parse_quota_page_text(
+        "Usage limits\nGoogle AI Pro\nGemini 2.5 Pro\n84% remaining\nResets in 2 hours 40 minutes",
+        "2026-12-14T22:30:00Z",
+    );
+    store.save_live_quota("work", &live_snap).unwrap();
+    let synced = store
+        .get_quota_summary_for_account(None, "pro", "work")
+        .unwrap();
+    assert_eq!(synced.source, "live_quota_page");
+    assert_eq!(synced.plan, "Google AI Pro");
+    let live = synced.live.unwrap();
+    assert_eq!(live.entries.len(), 1);
+    assert_eq!(live.entries[0].remaining_pct, Some(84));
+    assert_eq!(live.entries[0].used_pct, Some(16));
+
+    // Cache Google account identity (avatar + email + display name) per profile
+    store
+        .save_account_identity(
+            "work",
+            &GoogleAccountIdentity {
+                email: Some("luca@example.com".to_string()),
+                display_name: Some("Luca".to_string()),
+                avatar_url: Some("https://lh3.googleusercontent.com/a/example=s64".to_string()),
+            },
+        )
+        .unwrap();
+    let loaded = store.get_account_identity("work").unwrap();
+    assert_eq!(loaded.email.as_deref(), Some("luca@example.com"));
+    assert_eq!(loaded.display_name.as_deref(), Some("Luca"));
+    assert_eq!(
+        loaded.avatar_url.as_deref(),
+        Some("https://lh3.googleusercontent.com/a/example=s64")
+    );
+}

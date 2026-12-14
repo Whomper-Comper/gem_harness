@@ -1,11 +1,11 @@
 use crate::agent::{AgentOrchestrator, ApprovalDecision, ServerEvent};
-use crate::browser::BrowserManager;
+use crate::browser::{BrowserManager, BrowserSnapshot, GoogleAccountIdentity};
 use crate::config::{HarnessConfig, SafetyMode, normalize_display_path, sanitize_account_name};
 use crate::instructions::{
     load_instructions, primary_global_agents_path, primary_workspace_agents_path,
     save_instruction_file, starter_global_agents_md,
 };
-use crate::quota::{QuotaLimits, normalize_model_tier};
+use crate::quota::normalize_model_tier;
 use crate::store::Store;
 use crate::tools::{revert_session_snapshots, revert_snapshot, sanitize_filename};
 use crate::workspace::{
@@ -67,7 +67,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models", get(list_models_api))
         .route("/api/models/select", post(select_model_api))
         .route("/api/quota", get(get_quota_api))
-        .route("/api/quota/config", post(update_quota_config_api))
+        .route("/api/quota/refresh", post(refresh_quota_api))
         .route("/api/quota/reset", post(reset_quota_api))
         .route("/api/instructions", get(get_instructions_api))
         .route("/api/instructions/save", post(save_instructions_api))
@@ -388,16 +388,17 @@ async fn get_state(State(state): State<AppState>, headers: HeaderMap) -> Respons
             .unwrap_or_else(|| "Gemini Web".to_string())
     };
     let active_tier = compute_active_tier(&reasoning_level, &model_label);
+    persist_browser_identity(&state.store, &browser);
     let quota = state
         .store
-        .get_quota_summary(Some(&active_id), active_tier)
+        .get_quota_summary_for_account(Some(&active_id), active_tier, &browser.account_name)
         .ok();
     let instructions = load_instructions(
         &active_ws_path,
         &state.config.data_dir,
         state.config.max_instruction_chars,
     );
-    let accounts = build_accounts_payload(&state.config, &browser.account_name);
+    let accounts = build_accounts_payload(&state.config, &state.store, &browser);
 
     axum::Json(serde_json::json!({
         "sessions": sessions,
@@ -715,26 +716,72 @@ struct AccountItem {
     profile_dir: String,
     initialized: bool,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar_url: Option<String>,
 }
 
-fn build_accounts_payload(config: &HarnessConfig, active_name: &str) -> Vec<AccountItem> {
+fn persist_browser_identity(store: &Store, snap: &BrowserSnapshot) {
+    let id = GoogleAccountIdentity {
+        email: snap.account_email.clone(),
+        display_name: snap.account_display_name.clone(),
+        avatar_url: snap.account_avatar_url.clone(),
+    };
+    let _ = store.save_account_identity(&snap.account_name, &id);
+}
+
+fn build_accounts_payload(
+    config: &HarnessConfig,
+    store: &Store,
+    browser: &BrowserSnapshot,
+) -> Vec<AccountItem> {
+    let active_name = browser.account_name.as_str();
     let mut items: Vec<AccountItem> = config
         .list_saved_accounts()
         .into_iter()
-        .map(|(name, path, initialized)| AccountItem {
-            active: name == active_name,
-            name,
-            profile_dir: normalize_display_path(&path),
-            initialized,
+        .map(|(name, path, initialized)| {
+            let active = name == active_name;
+            let cached = store.get_account_identity(&name).unwrap_or_default();
+            let email = if active {
+                browser.account_email.clone().or(cached.email)
+            } else {
+                cached.email
+            };
+            let display_name = if active {
+                browser.account_display_name.clone().or(cached.display_name)
+            } else {
+                cached.display_name
+            };
+            let avatar_url = if active {
+                browser.account_avatar_url.clone().or(cached.avatar_url)
+            } else {
+                cached.avatar_url
+            };
+            AccountItem {
+                active,
+                name,
+                profile_dir: normalize_display_path(&path),
+                initialized,
+                email,
+                display_name,
+                avatar_url,
+            }
         })
         .collect();
     if !items.iter().any(|a| a.name == active_name) {
         let p = config.profile_dir_for_account(Some(active_name));
+        let cached = store.get_account_identity(active_name).unwrap_or_default();
         items.push(AccountItem {
             name: active_name.to_string(),
             profile_dir: normalize_display_path(&p),
-            initialized: p.join("Default").exists(),
+            initialized: p.join("Default").exists() || p.join("user.js").exists(),
             active: true,
+            email: browser.account_email.clone().or(cached.email),
+            display_name: browser.account_display_name.clone().or(cached.display_name),
+            avatar_url: browser.account_avatar_url.clone().or(cached.avatar_url),
         });
     }
     items
@@ -745,7 +792,8 @@ async fn list_browser_accounts(State(state): State<AppState>, headers: HeaderMap
         return r;
     }
     let snap = state.browser.snapshot().await;
-    let accounts = build_accounts_payload(&state.config, &snap.account_name);
+    persist_browser_identity(&state.store, &snap);
+    let accounts = build_accounts_payload(&state.config, &state.store, &snap);
     axum::Json(serde_json::json!({
         "active_account": snap.account_name,
         "accounts": accounts,
@@ -804,10 +852,11 @@ async fn switch_browser_account(
         .await
     {
         Ok(snap) => {
+            persist_browser_identity(&state.store, &snap);
             state.orchestrator.emit(ServerEvent::BrowserStateChanged {
                 snapshot: snap.clone(),
             });
-            let accounts = build_accounts_payload(&state.config, &snap.account_name);
+            let accounts = build_accounts_payload(&state.config, &state.store, &snap);
             axum::Json(serde_json::json!({
                 "snapshot": snap,
                 "active_account": clean,
@@ -1419,8 +1468,13 @@ async fn select_model_api(
             .emit(ServerEvent::SessionUpdated { session });
     }
 
+    let browser_snap = state.browser.snapshot().await;
     let tier = compute_active_tier(&effective_reasoning, &outcome.active_model);
-    if let Ok(quota) = state.store.get_quota_summary(Some(&sid), tier) {
+    if let Ok(quota) =
+        state
+            .store
+            .get_quota_summary_for_account(Some(&sid), tier, &browser_snap.account_name)
+    {
         state.orchestrator.emit(ServerEvent::QuotaUpdated { quota });
     }
 
@@ -1445,53 +1499,57 @@ async fn get_quota_api(State(state): State<AppState>, headers: HeaderMap) -> Res
         .unwrap_or_else(|| state.config.default_reasoning.clone());
     let browser = state.browser.snapshot().await;
     let model_label = if !browser.active_model.trim().is_empty() {
-        browser.active_model
+        browser.active_model.clone()
     } else {
         sess.and_then(|s| s.model_name)
             .unwrap_or_else(|| "Gemini Web".to_string())
     };
     let tier = compute_active_tier(&reasoning, &model_label);
-    match state.store.get_quota_summary(Some(&sid), tier) {
+    match state
+        .store
+        .get_quota_summary_for_account(Some(&sid), tier, &browser.account_name)
+    {
         Ok(q) => axum::Json(q).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
-#[derive(Deserialize)]
-struct QuotaConfigReq {
-    plan: Option<String>,
-    limits: Option<QuotaLimits>,
-}
-
-async fn update_quota_config_api(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    axum::Json(body): axum::Json<QuotaConfigReq>,
-) -> Response {
+/// Reads live quota / usage limits directly from Gemini Web's Settings -> Usage Limits page.
+async fn refresh_quota_api(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = guard_api(&state, &headers) {
         return r;
     }
-    let new_limits = if let Some(lim) = body.limits {
-        lim
-    } else if let Some(plan) = body.plan {
-        QuotaLimits::for_preset(&plan)
-    } else {
-        state.store.get_quota_limits()
-    };
-
-    if let Err(e) = state.store.save_quota_limits(&new_limits) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let browser = state.browser.snapshot().await;
+    match state.browser.read_live_quota().await {
+        Ok(live_snap) => {
+            let _ = state
+                .store
+                .save_live_quota(&browser.account_name, &live_snap);
+        }
+        Err(e) => {
+            let fallback = crate::quota::LiveQuotaSnapshot {
+                source: "unavailable".to_string(),
+                fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+                error: Some(e.to_string()),
+                ..Default::default()
+            };
+            let _ = state
+                .store
+                .save_live_quota(&browser.account_name, &fallback);
+        }
     }
 
     let (sid, _) = active_session_workspace_path(&state).await;
-    let browser = state.browser.snapshot().await;
     let sess = state.store.get_session(&sid).ok().flatten();
     let reasoning = sess
         .as_ref()
         .and_then(|s| s.reasoning_level.clone())
         .unwrap_or_else(|| state.config.default_reasoning.clone());
     let tier = compute_active_tier(&reasoning, &browser.active_model);
-    match state.store.get_quota_summary(Some(&sid), tier) {
+    match state
+        .store
+        .get_quota_summary_for_account(Some(&sid), tier, &browser.account_name)
+    {
         Ok(quota) => {
             state.orchestrator.emit(ServerEvent::QuotaUpdated {
                 quota: quota.clone(),
@@ -1517,7 +1575,10 @@ async fn reset_quota_api(State(state): State<AppState>, headers: HeaderMap) -> R
         .and_then(|s| s.reasoning_level.clone())
         .unwrap_or_else(|| state.config.default_reasoning.clone());
     let tier = compute_active_tier(&reasoning, &browser.active_model);
-    match state.store.get_quota_summary(Some(&sid), tier) {
+    match state
+        .store
+        .get_quota_summary_for_account(Some(&sid), tier, &browser.account_name)
+    {
         Ok(quota) => {
             state.orchestrator.emit(ServerEvent::QuotaUpdated {
                 quota: quota.clone(),

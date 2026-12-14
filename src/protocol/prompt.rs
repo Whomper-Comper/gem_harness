@@ -160,10 +160,10 @@ Available tools:
 
 Important rules:
 1. Prefer forward slashes (/) in file paths inside JSON to avoid Windows backslash escaping issues.
-2. Prefer targeted edit_file calls over full write_file rewrites whenever modifying existing files.
+2. Prefer targeted edit_file or multi_edit_file calls over full write_file rewrites whenever modifying existing files.
 3. Safety rule: You MUST set "dangerous": true and provide "danger_reason" whenever a command or edit deletes data, resets git history, modifies files outside the workspace, installs global packages, or performs irreversible side effects.
 4. Do NOT open Gemini Canvas, do NOT run cloud Python/code-execution sandboxes, and do NOT simulate or hallucinate tool output. Wait for the harness's automatic [TOOL_RESULTS] reply.
-5. Batch independent read-only calls (read_file, list_dir, search_files) into the same reply to save turns.
+5. Parallel & multi-command batching (CRITICAL FOR SPEED): Emit ALL independent tool calls and multiple commands you want to run in ONE reply using multiple ```antigravity-tool blocks (multiple read_file, search_files, list_dir, file_outline, edits across different files, and multiple run_command calls). The harness runs the entire batch and replies with all [TOOL_RESULTS] together in a single turn. Use multi_edit_file for multiple patches to one file, and chain tightly dependent shell steps inside one run_command (e.g. fmt + lint + test) instead of spending separate turns.
 6. Verification discipline: after editing code, run the relevant build/test command and read its real output before claiming success.
 7. Continuation discipline: if work remains on the user's request (more edits, tests, verification, or git steps), NEVER stop with a plain prose update — always emit a tool block or `{{"tool":"request_continue","reason":"..."}}` so the harness automatically continues.
 8. Only reply with NO ```antigravity-tool blocks when the entire task is genuinely finished or you are explicitly waiting for user input.
@@ -180,7 +180,7 @@ User Request:
 }
 
 pub fn build_drift_reminder() -> &'static str {
-    "Protocol reminder: emit valid JSON inside ```antigravity-tool blocks (use forward slashes in paths; set \"dangerous\": true for destructive actions). If more work remains, emit request_continue instead of stopping. Reply without tool blocks only when finished or asking the user."
+    "Protocol reminder: batch all independent tool calls and multiple commands together as multiple ```antigravity-tool JSON blocks in one reply so all results return faster (use forward slashes in paths; set \"dangerous\": true for destructive actions). If more work remains, emit request_continue instead of stopping. Reply without tool blocks only when finished or asking the user."
 }
 
 pub fn format_tool_results(

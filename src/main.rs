@@ -266,24 +266,42 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Background health monitor (detects login completion / session expiry / quota alerts)
+    // Background health monitor (detects login completion / session expiry / Google account identity)
     {
         let b_mon = browser.clone();
         let o_mon = orchestrator.clone();
+        let s_mon = store.clone();
         tokio::spawn(async move {
             let mut last_status = None;
             let mut last_url = String::new();
+            let mut last_email: Option<String> = None;
+            let mut last_avatar: Option<String> = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(4)).await;
                 let snap = match b_mon.inspect_health().await {
                     Ok(s) => s,
                     Err(_) => b_mon.snapshot().await,
                 };
-                let changed =
-                    last_status.as_ref() != Some(&snap.status) || last_url != snap.current_url;
+                if snap.account_email.is_some()
+                    || snap.account_display_name.is_some()
+                    || snap.account_avatar_url.is_some()
+                {
+                    let id = gemini_harness::browser::GoogleAccountIdentity {
+                        email: snap.account_email.clone(),
+                        display_name: snap.account_display_name.clone(),
+                        avatar_url: snap.account_avatar_url.clone(),
+                    };
+                    let _ = s_mon.save_account_identity(&snap.account_name, &id);
+                }
+                let changed = last_status.as_ref() != Some(&snap.status)
+                    || last_url != snap.current_url
+                    || last_email != snap.account_email
+                    || last_avatar != snap.account_avatar_url;
                 if changed {
                     last_status = Some(snap.status.clone());
                     last_url = snap.current_url.clone();
+                    last_email = snap.account_email.clone();
+                    last_avatar = snap.account_avatar_url.clone();
                     o_mon.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
                 }
             }

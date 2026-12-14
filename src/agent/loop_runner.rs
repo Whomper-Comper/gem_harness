@@ -972,7 +972,11 @@ impl AgentOrchestrator {
                     outbound_text.len(),
                     out_chars,
                 );
-                if let Ok(quota) = self.store.get_quota_summary(Some(&session.id), tier) {
+                if let Ok(quota) = self.store.get_quota_summary_for_account(
+                    Some(&session.id),
+                    tier,
+                    &snap.account_name,
+                ) {
                     self.emit(ServerEvent::QuotaUpdated { quota });
                 }
             }
@@ -1741,7 +1745,11 @@ impl AgentOrchestrator {
                 let _ = self
                     .store
                     .set_cooldown(tier, &until.to_rfc3339(), Some(msg));
-                if let Ok(quota) = self.store.get_quota_summary(Some(&session.id), tier) {
+                if let Ok(quota) = self.store.get_quota_summary_for_account(
+                    Some(&session.id),
+                    tier,
+                    &snap.account_name,
+                ) {
                     self.emit(ServerEvent::QuotaUpdated { quota });
                 }
             }

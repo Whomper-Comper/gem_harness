@@ -49,6 +49,8 @@ const els = {
   showBrowserToggle: document.getElementById("show-browser-toggle"),
   browserPillBtn: document.getElementById("browser-pill-btn"),
   browserDot: document.getElementById("browser-dot"),
+  browserAccountAvatar: document.getElementById("browser-account-avatar"),
+  browserAccountInitial: document.getElementById("browser-account-initial"),
   browserStatusText: document.getElementById("browser-status-text"),
   modelPickerBtn: document.getElementById("model-picker-btn"),
   modelPickerLabel: document.getElementById("model-picker-label"),
@@ -60,9 +62,12 @@ const els = {
   quotaPillDot: document.getElementById("quota-pill-dot"),
   quotaPillLabel: document.getElementById("quota-pill-label"),
   quotaPopover: document.getElementById("quota-popover"),
-  quotaPlanSelect: document.getElementById("quota-plan-select"),
+  quotaPlanBadge: document.getElementById("quota-plan-badge"),
+  quotaRefreshBtn: document.getElementById("quota-refresh-btn"),
+  quotaLiveList: document.getElementById("quota-live-list"),
   quotaTiersList: document.getElementById("quota-tiers-list"),
   quotaSessionStats: document.getElementById("quota-session-stats"),
+  quotaSyncedAt: document.getElementById("quota-synced-at"),
   quotaResetBtn: document.getElementById("quota-reset-btn"),
   navBrowserBtn: document.getElementById("nav-browser-btn"),
   navBrowserLabel: document.getElementById("nav-browser-label"),
@@ -123,6 +128,7 @@ const els = {
   newProjGit: document.getElementById("new-proj-git"),
   newProjAgents: document.getElementById("new-proj-agents"),
   createProjBtn: document.getElementById("create-proj-btn"),
+  activeAccountCard: document.getElementById("active-account-card"),
   accountPillsList: document.getElementById("account-pills-list"),
   newAccountInput: document.getElementById("new-account-input"),
   switchAccountBtn: document.getElementById("switch-account-btn"),
@@ -529,16 +535,42 @@ function renderTopAndComposerChrome() {
     const acct = state.browser.account_name && state.browser.account_name !== "default"
       ? state.browser.account_name
       : "";
+    const activeAcctMeta = (state.accounts || []).find((a) => a.name === (state.browser.account_name || "default")) || {};
+    const email = state.browser.account_email || activeAcctMeta.email || "";
+    const displayName = state.browser.account_display_name || activeAcctMeta.display_name || "";
+    const avatarUrl = state.browser.account_avatar_url || activeAcctMeta.avatar_url || "";
     const modeLabel = isVisible ? "Visible" : "Headless";
-    const baseLabel = acct ? `${modeLabel} · ${acct}` : modeLabel;
+    const shortIdentity = email ? email.split("@")[0] : acct;
+    const baseLabel = shortIdentity ? `${modeLabel} · ${shortIdentity}` : modeLabel;
     els.navBrowserLabel.textContent = isVisible ? "Hide Browser" : "Show Browser";
+
+    if (els.browserAccountAvatar && els.browserAccountInitial) {
+      if (avatarUrl) {
+        if (els.browserAccountAvatar.src !== avatarUrl) {
+          els.browserAccountAvatar.src = avatarUrl;
+        }
+        els.browserAccountAvatar.alt = displayName || email || state.browser.account_name || "Google account";
+        els.browserAccountAvatar.classList.remove("hidden");
+        els.browserAccountInitial.classList.add("hidden");
+      } else if (email || displayName || acct) {
+        const ch = (displayName || email || acct).trim().charAt(0).toUpperCase() || "G";
+        els.browserAccountInitial.textContent = ch;
+        els.browserAccountInitial.classList.remove("hidden");
+        els.browserAccountAvatar.classList.add("hidden");
+      } else {
+        els.browserAccountAvatar.classList.add("hidden");
+        els.browserAccountInitial.classList.add("hidden");
+      }
+    }
 
     const statusObj = state.browser.status || { state: "stopped" };
     const s = statusObj.state;
 
     els.browserAlertBanner.classList.add("hidden");
     els.browserPillBtn.classList.remove("pill-blue");
-    els.browserPillBtn.title = `Account: ${state.browser.account_name || "default"} — click to toggle Show / Hide Chrome window`;
+    const acctSummary = [displayName, email ? `<${email}>` : ""].filter(Boolean).join(" ") || (state.browser.account_name || "default");
+    const engineLabel = state.browser.engine === "firefox" ? "Firefox" : "Chrome";
+    els.browserPillBtn.title = `Google Account: ${acctSummary} (${engineLabel}) — click to toggle Show / Hide browser window`;
 
     let dotCls = "dot-muted";
     let text = baseLabel;
@@ -1617,39 +1649,106 @@ function renderQuotaChrome() {
     return;
   }
 
-  if (["free", "ai_pro", "ai_ultra"].includes(q.plan)) {
-    els.quotaPlanSelect.value = q.plan;
+  const live = q.live && q.live.source === "live_quota_page" ? q.live : null;
+  if (els.quotaPlanBadge) {
+    els.quotaPlanBadge.textContent = (live && live.plan_label) || q.plan || "Gemini Web";
   }
 
   const activeTierObj =
     q.tiers.find((t) => t.tier === q.active_tier) || q.tiers[0];
-  const warnPct = q.warn_threshold_pct || 80;
+  const liveActiveEntry = live && Array.isArray(live.entries)
+    ? live.entries.find((e) => e.tier === q.active_tier) || live.entries[0]
+    : null;
 
-  if (activeTierObj) {
-    const cdRem = formatCooldownRemaining(activeTierObj.cooldown_until);
-    const maxPct = Math.max(activeTierObj.pct_3h || 0, activeTierObj.pct_24h || 0);
-    if (cdRem) {
+  const cdRem = activeTierObj ? formatCooldownRemaining(activeTierObj.cooldown_until) : null;
+  if (cdRem) {
+    els.quotaPillDot.className = "status-dot dot-error";
+    els.quotaPillBtn.classList.add("quota-crit");
+    els.quotaPillLabel.textContent = `Cooldown ${cdRem}`;
+  } else if (liveActiveEntry && typeof liveActiveEntry.remaining_pct === "number") {
+    const rem = liveActiveEntry.remaining_pct;
+    const used = typeof liveActiveEntry.used_pct === "number" ? liveActiveEntry.used_pct : 100 - rem;
+    els.quotaPillLabel.textContent = `${liveActiveEntry.label} ${rem}% left`;
+    if (used >= 95) {
       els.quotaPillDot.className = "status-dot dot-error";
       els.quotaPillBtn.classList.add("quota-crit");
-      els.quotaPillLabel.textContent = `Cooldown ${cdRem}`;
+    } else if (used >= 80) {
+      els.quotaPillDot.className = "status-dot dot-warn";
+      els.quotaPillBtn.classList.add("quota-warn");
     } else {
-      els.quotaPillLabel.textContent = `${activeTierObj.label} ${activeTierObj.used_3h}/${activeTierObj.limit_3h}`;
-      if (maxPct >= 95) {
-        els.quotaPillDot.className = "status-dot dot-error";
-        els.quotaPillBtn.classList.add("quota-crit");
-      } else if (maxPct >= warnPct) {
-        els.quotaPillDot.className = "status-dot dot-warn";
-        els.quotaPillBtn.classList.add("quota-warn");
-      } else if (maxPct >= 70) {
-        els.quotaPillDot.className = "status-dot dot-warn";
-      } else {
-        els.quotaPillDot.className = "status-dot dot-ready";
+      els.quotaPillDot.className = "status-dot dot-ready";
+    }
+  } else if (liveActiveEntry && liveActiveEntry.status_text) {
+    els.quotaPillDot.className = "status-dot dot-ready";
+    els.quotaPillLabel.textContent = liveActiveEntry.status_text.slice(0, 26);
+  } else if (activeTierObj) {
+    els.quotaPillDot.className = "status-dot dot-ready";
+    els.quotaPillLabel.textContent = `${activeTierObj.label} · ${activeTierObj.used_3h} sent`;
+  } else {
+    els.quotaPillDot.className = "status-dot dot-muted";
+    els.quotaPillLabel.textContent = "Quota";
+  }
+
+  if (els.quotaLiveList) {
+    els.quotaLiveList.replaceChildren();
+    if (live && Array.isArray(live.entries) && live.entries.length > 0) {
+      for (const entry of live.entries) {
+        const row = document.createElement("div");
+        row.className = "quota-tier-row";
+
+        const head = document.createElement("div");
+        head.className = "quota-tier-head";
+        const nameEl = document.createElement("strong");
+        nameEl.textContent = entry.label;
+        const valEl = document.createElement("span");
+        valEl.className = "mono";
+        valEl.textContent =
+          typeof entry.remaining_pct === "number"
+            ? `${entry.remaining_pct}% left`
+            : entry.status_text;
+        head.append(nameEl, valEl);
+        row.appendChild(head);
+
+        if (typeof entry.used_pct === "number") {
+          const track = document.createElement("div");
+          track.className = "quota-bar-track";
+          const fill = document.createElement("div");
+          fill.className = "quota-bar-fill";
+          if (entry.used_pct >= 95) fill.classList.add("crit");
+          else if (entry.used_pct >= 80) fill.classList.add("warn");
+          fill.style.width = `${Math.min(100, Math.max(0, entry.used_pct))}%`;
+          track.appendChild(fill);
+          row.appendChild(track);
+        }
+
+        if (entry.reset_text || entry.status_text) {
+          const sub = document.createElement("div");
+          sub.className = "quota-live-sub mono";
+          sub.textContent = entry.reset_text || entry.status_text;
+          row.appendChild(sub);
+        }
+        els.quotaLiveList.appendChild(row);
       }
+    } else if (live && live.raw_summary) {
+      const box = document.createElement("div");
+      box.className = "quota-tier-row quota-live-note";
+      box.textContent = live.raw_summary;
+      els.quotaLiveList.appendChild(box);
+    } else {
+      const note = document.createElement("div");
+      note.className = "quota-tier-row quota-live-note";
+      note.textContent =
+        (q.live && q.live.error) ||
+        "Click Sync to read live limits directly from Gemini Settings → Usage Limits (no guessed caps).";
+      els.quotaLiveList.appendChild(note);
     }
   }
 
   els.quotaTiersList.replaceChildren();
   for (const t of q.tiers) {
+    if (t.used_3h === 0 && t.used_24h === 0 && !t.cooldown_until && t.tier !== q.active_tier) {
+      continue;
+    }
     const row = document.createElement("div");
     row.className = "quota-tier-row";
 
@@ -1659,22 +1758,19 @@ function renderQuotaChrome() {
     nameEl.textContent = t.label + (t.tier === q.active_tier ? " • active" : "");
     head.appendChild(nameEl);
 
-    const cdRem = formatCooldownRemaining(t.cooldown_until);
-    if (cdRem) {
+    const tierCd = formatCooldownRemaining(t.cooldown_until);
+    if (tierCd) {
       const cdSpan = document.createElement("span");
       cdSpan.className = "quota-cooldown-tag mono";
-      cdSpan.textContent = `Cooldown ${cdRem}`;
+      cdSpan.textContent = `Cooldown ${tierCd}`;
       head.appendChild(cdSpan);
+    } else {
+      const countsSpan = document.createElement("span");
+      countsSpan.className = "quota-live-sub mono";
+      countsSpan.textContent = `3h: ${t.used_3h} • 24h: ${t.used_24h}`;
+      head.appendChild(countsSpan);
     }
     row.appendChild(head);
-
-    const bars = document.createElement("div");
-    bars.className = "quota-bars-pair mono";
-    bars.append(
-      buildQuotaBarCol("3h", t.used_3h, t.limit_3h, t.pct_3h, warnPct),
-      buildQuotaBarCol("24h", t.used_24h, t.limit_24h, t.pct_24h, warnPct)
-    );
-    row.appendChild(bars);
     els.quotaTiersList.appendChild(row);
   }
 
@@ -1682,27 +1778,35 @@ function renderQuotaChrome() {
   const totalTok = (s.est_input_tokens || 0) + (s.est_output_tokens || 0);
   els.quotaSessionStats.textContent =
     `User turns: ${s.user_turns} • Tool loops: ${s.tool_loop_turns} • Est. tokens: ${totalTok.toLocaleString()}`;
+
+  if (els.quotaSyncedAt) {
+    if (q.live && q.live.fetched_at) {
+      const dt = new Date(q.live.fetched_at);
+      els.quotaSyncedAt.textContent = Number.isNaN(dt.getTime())
+        ? "Synced"
+        : `Synced ${dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    } else {
+      els.quotaSyncedAt.textContent = "Not synced yet";
+    }
+  }
 }
 
-function buildQuotaBarCol(windowLabel, used, limit, pct, warnPct) {
-  const col = document.createElement("div");
-  col.className = "quota-bar-col";
-
-  const txt = document.createElement("span");
-  txt.textContent = `${windowLabel}: ${used}/${limit}`;
-
-  const track = document.createElement("div");
-  track.className = "quota-bar-track";
-
-  const fill = document.createElement("div");
-  fill.className = "quota-bar-fill";
-  if (pct >= 95) fill.classList.add("crit");
-  else if (pct >= warnPct) fill.classList.add("warn");
-  fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-
-  track.appendChild(fill);
-  col.append(txt, track);
-  return col;
+async function syncLiveQuotaFromGemini() {
+  if (els.quotaRefreshBtn) {
+    els.quotaRefreshBtn.disabled = true;
+    els.quotaRefreshBtn.textContent = "Syncing…";
+  }
+  try {
+    state.quota = await api("/api/quota/refresh", { method: "POST" });
+    renderQuotaChrome();
+  } catch (err) {
+    showToast(`Quota sync failed: ${err.message}`, "error");
+  } finally {
+    if (els.quotaRefreshBtn) {
+      els.quotaRefreshBtn.disabled = false;
+      els.quotaRefreshBtn.textContent = "Sync";
+    }
+  }
 }
 
 function openSettingsDialog() {
@@ -1735,21 +1839,80 @@ async function refreshAccountsList() {
   } catch {}
 }
 
+function createAccountAvatarNode(avatarUrl, label) {
+  if (avatarUrl) {
+    const img = document.createElement("img");
+    img.className = "account-avatar-mini";
+    img.src = avatarUrl;
+    img.alt = label || "Google account";
+    img.referrerPolicy = "no-referrer";
+    return img;
+  }
+  const badge = document.createElement("span");
+  badge.className = "account-initial-mini";
+  badge.textContent = (String(label || "G").trim().charAt(0) || "G").toUpperCase();
+  return badge;
+}
+
 function renderAccountPills() {
   if (!els.accountPillsList) return;
   els.accountPillsList.replaceChildren();
   const activeAcct = (state.browser && state.browser.account_name) || "default";
   const list = state.accounts && state.accounts.length > 0
     ? state.accounts
-    : [{ name: activeAcct, active: true, initialized: true }];
+    : [{
+        name: activeAcct,
+        active: true,
+        initialized: true,
+        email: state.browser && state.browser.account_email,
+        display_name: state.browser && state.browser.account_display_name,
+        avatar_url: state.browser && state.browser.account_avatar_url,
+      }];
+
+  if (els.activeAccountCard) {
+    const activeMeta = list.find((a) => a.name === activeAcct) || {};
+    const email = (state.browser && state.browser.account_email) || activeMeta.email || "";
+    const displayName = (state.browser && state.browser.account_display_name) || activeMeta.display_name || "";
+    const avatarUrl = (state.browser && state.browser.account_avatar_url) || activeMeta.avatar_url || "";
+    els.activeAccountCard.replaceChildren();
+    if (email || displayName || avatarUrl) {
+      els.activeAccountCard.classList.remove("hidden");
+      const avatar = createAccountAvatarNode(avatarUrl, displayName || email || activeAcct);
+      avatar.classList.add("account-avatar-lg");
+      const info = document.createElement("div");
+      info.className = "active-account-info";
+      const line1 = document.createElement("div");
+      line1.className = "active-account-name";
+      line1.textContent = displayName || email || activeAcct;
+      const line2 = document.createElement("div");
+      line2.className = "active-account-email mono";
+      line2.textContent = email ? `${email} • profile: ${activeAcct}` : `profile: ${activeAcct}`;
+      info.append(line1, line2);
+      els.activeAccountCard.append(avatar, info);
+    } else {
+      els.activeAccountCard.classList.add("hidden");
+    }
+  }
 
   for (const acct of list) {
     const btn = document.createElement("button");
     btn.type = "button";
     const isAct = acct.name === activeAcct;
+    const email = isAct ? ((state.browser && state.browser.account_email) || acct.email) : acct.email;
+    const displayName = isAct ? ((state.browser && state.browser.account_display_name) || acct.display_name) : acct.display_name;
+    const avatarUrl = isAct ? ((state.browser && state.browser.account_avatar_url) || acct.avatar_url) : acct.avatar_url;
     btn.className = `account-pill ${isAct ? "active" : ""}`;
-    btn.textContent = acct.initialized ? acct.name : `${acct.name} (new)`;
-    btn.title = acct.profile_dir || acct.name;
+    btn.appendChild(createAccountAvatarNode(avatarUrl, displayName || email || acct.name));
+    const lbl = document.createElement("span");
+    lbl.textContent = acct.initialized ? acct.name : `${acct.name} (new)`;
+    btn.appendChild(lbl);
+    if (email) {
+      const em = document.createElement("span");
+      em.className = "account-pill-email";
+      em.textContent = email;
+      btn.appendChild(em);
+    }
+    btn.title = [displayName, email, acct.profile_dir].filter(Boolean).join(" • ") || acct.name;
     btn.addEventListener("click", () => switchGoogleAccount(acct.name, false));
     els.accountPillsList.appendChild(btn);
   }
@@ -2085,20 +2248,15 @@ els.quotaPillBtn.addEventListener("click", async (e) => {
     try {
       state.quota = await api("/api/quota");
       renderQuotaChrome();
+      if (!state.quota || !state.quota.live || state.quota.live.source !== "live_quota_page") {
+        syncLiveQuotaFromGemini();
+      }
     } catch {}
   }
 });
 
-els.quotaPlanSelect.addEventListener("change", async (e) => {
-  try {
-    state.quota = await api("/api/quota/config", {
-      method: "POST",
-      body: JSON.stringify({ plan: e.target.value }),
-    });
-    renderQuotaChrome();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
+els.quotaRefreshBtn?.addEventListener("click", async () => {
+  await syncLiveQuotaFromGemini();
 });
 
 els.quotaResetBtn.addEventListener("click", async () => {
