@@ -1143,13 +1143,88 @@ function buildArtifactEl(art) {
   sub.textContent = `${art.caption ? art.caption + " • " : ""}${formatBytes(art.size_bytes)} • ${art.mime_type}`;
   info.append(title, sub);
 
+  const actions = document.createElement("div");
+  actions.style.display = "flex";
+  actions.style.gap = "6px";
+  actions.style.alignItems = "center";
+
+  const isTextLike =
+    art.mime_type &&
+    (art.mime_type.startsWith("text/") ||
+      art.mime_type.includes("json") ||
+      art.mime_type.includes("markdown") ||
+      /\.(md|txt|json|html|css|js|rs|ts|py|toml|ya?ml)$/i.test(art.name || ""));
+
+  const previewWrap = document.createElement("div");
+  previewWrap.className = "artifact-inline-preview hidden";
+
+  if (isTextLike) {
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "flat-btn flat-btn-xs";
+    prevBtn.textContent = "Preview";
+    prevBtn.addEventListener("click", async () => {
+      if (!previewWrap.classList.contains("hidden")) {
+        previewWrap.classList.add("hidden");
+        prevBtn.textContent = "Preview";
+        return;
+      }
+      prevBtn.textContent = "Loading...";
+      try {
+        const res = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+        const text = await res.text();
+        previewWrap.replaceChildren();
+        const bar = document.createElement("div");
+        bar.className = "artifact-preview-bar";
+        const commentBtn = document.createElement("button");
+        commentBtn.type = "button";
+        commentBtn.className = "flat-btn flat-btn-xs";
+        commentBtn.textContent = "Comment in Chat";
+        commentBtn.addEventListener("click", () => {
+          const sel = window.getSelection()?.toString()?.trim();
+          const snippet = sel ? `\n> ${sel.replace(/\n/g, "\n> ")}` : "";
+          const prefix = `[Artifact feedback: ${art.name}]${snippet}\n`;
+          els.promptInput.value = `${prefix}${els.promptInput.value}`;
+          els.promptInput.focus();
+          showToast(`Added ${art.name} to chat for inline feedback`, "info");
+        });
+        const printBtn = document.createElement("button");
+        printBtn.type = "button";
+        printBtn.className = "flat-btn flat-btn-xs";
+        printBtn.textContent = "Export PDF";
+        printBtn.addEventListener("click", () => {
+          const w = window.open("", "_blank");
+          if (w) {
+            w.document.write(`<title>${art.name}</title><pre style="white-space:pre-wrap;font-family:monospace;padding:24px">${text.replace(/</g, "&lt;")}</pre>`);
+            w.document.close();
+            w.print();
+          }
+        });
+        bar.append(commentBtn, printBtn);
+        const pre = document.createElement("pre");
+        pre.className = "tool-pre scroller";
+        pre.style.maxHeight = "260px";
+        pre.textContent = text.slice(0, 40000);
+        previewWrap.append(bar, pre);
+        previewWrap.classList.remove("hidden");
+        prevBtn.textContent = "Hide";
+      } catch (err) {
+        prevBtn.textContent = "Preview";
+        showToast(`Preview failed: ${err.message}`, "error");
+      }
+    });
+    actions.appendChild(prevBtn);
+  }
+
   const dl = document.createElement("a");
   dl.href = `/api/artifacts/${encodeURIComponent(art.id)}?download=1`;
   dl.className = "flat-btn flat-btn-xs";
   dl.textContent = "Download";
+  actions.appendChild(dl);
 
-  row.append(info, dl);
+  row.append(info, actions);
   card.appendChild(row);
+  card.appendChild(previewWrap);
 
   if (art.mime_type && art.mime_type.startsWith("image/") && art.mime_type !== "image/svg+xml") {
     const img = document.createElement("img");
@@ -1303,7 +1378,7 @@ function renderInspector() {
       els.artifactsContainer.appendChild(hint);
     } else {
       for (const art of artifacts) {
-        els.artifactsContainer.appendChild(buildArtifactCard(art));
+        els.artifactsContainer.appendChild(buildArtifactEl(art));
       }
     }
   }
