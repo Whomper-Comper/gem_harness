@@ -79,6 +79,7 @@ const els = {
   refreshBrowserBtn: document.getElementById("refresh-browser-btn"),
   stopAgentBtn: document.getElementById("stop-agent-btn"),
   toggleInspectorBtn: document.getElementById("toggle-inspector-btn"),
+  maximizeInspectorBtn: document.getElementById("maximize-inspector-btn"),
   closeInspectorBtn: document.getElementById("close-inspector-btn"),
   newSessionBtn: document.getElementById("new-session-btn"),
   sessionsList: document.getElementById("sessions-list"),
@@ -113,7 +114,10 @@ const els = {
   attachBtn: document.getElementById("attach-btn"),
   promptInput: document.getElementById("prompt-input"),
   sendBtn: document.getElementById("send-btn"),
+  overviewContainer: document.getElementById("overview-container"),
   diffsContainer: document.getElementById("diffs-container"),
+  agentsContainer: document.getElementById("agents-container"),
+  artifactsContainer: document.getElementById("artifacts-container"),
   terminalOutput: document.getElementById("terminal-output"),
   clearTerminalBtn: document.getElementById("clear-terminal-btn"),
   protocolContainer: document.getElementById("protocol-container"),
@@ -1233,6 +1237,76 @@ function renderInspector() {
       els.protocolContainer.appendChild(card);
     }
   }
+
+  // Overview quick-launcher tiles
+  if (els.overviewContainer) {
+    els.overviewContainer.replaceChildren();
+    const subagentRuns = (state.toolExecutions || []).filter((t) => t.tool_name === "invoke_subagent");
+    const artifacts = state.artifacts || [];
+    const grid = document.createElement("div");
+    grid.className = "overview-grid";
+    const tiles = [
+      { label: "Review Changes", count: state.snapshots.length, tab: "diffs" },
+      { label: "Subagents", count: subagentRuns.length, tab: "agents" },
+      { label: "Artifacts", count: artifacts.length, tab: "artifacts" },
+      { label: "Terminal", count: els.terminalOutput?.textContent ? "Live" : "Idle", tab: "terminal" },
+    ];
+    for (const t of tiles) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "overview-tile";
+      btn.innerHTML = `<span class="overview-tile-count mono">${t.count}</span><span class="overview-tile-label">${t.label}</span>`;
+      btn.addEventListener("click", () => selectInspectorTab(t.tab));
+      grid.appendChild(btn);
+    }
+    els.overviewContainer.appendChild(grid);
+  }
+
+  // Subagents tab
+  if (els.agentsContainer) {
+    els.agentsContainer.replaceChildren();
+    const subagentRuns = (state.toolExecutions || []).filter((t) => t.tool_name === "invoke_subagent");
+    if (subagentRuns.length === 0) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint muted";
+      hint.textContent = "No subagent runs in this conversation yet.";
+      els.agentsContainer.appendChild(hint);
+    } else {
+      for (const run of subagentRuns) {
+        const card = document.createElement("div");
+        card.className = "proto-card";
+        const head = document.createElement("div");
+        head.className = "proto-card-header mono";
+        const title = document.createElement("strong");
+        title.textContent = run.summary || `Subagent (${run.status})`;
+        const status = document.createElement("span");
+        status.className = "muted";
+        status.textContent = run.status;
+        head.append(title, status);
+        const pre = document.createElement("pre");
+        pre.className = "tool-pre scroller";
+        pre.textContent = run.output || "(running in secondary tab...)";
+        card.append(head, pre);
+        els.agentsContainer.appendChild(card);
+      }
+    }
+  }
+
+  // Artifacts tab
+  if (els.artifactsContainer) {
+    els.artifactsContainer.replaceChildren();
+    const artifacts = state.artifacts || [];
+    if (artifacts.length === 0) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint muted";
+      hint.textContent = "No artifacts delivered in this conversation yet.";
+      els.artifactsContainer.appendChild(hint);
+    } else {
+      for (const art of artifacts) {
+        els.artifactsContainer.appendChild(buildArtifactCard(art));
+      }
+    }
+  }
 }
 
 function renderStagedUploads() {
@@ -1272,9 +1346,10 @@ function selectInspectorTab(tabName) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   }
-  document.getElementById("tab-diffs").classList.toggle("hidden", tabName !== "diffs");
-  document.getElementById("tab-terminal").classList.toggle("hidden", tabName !== "terminal");
-  document.getElementById("tab-protocol").classList.toggle("hidden", tabName !== "protocol");
+  for (const name of ["overview", "diffs", "agents", "artifacts", "terminal", "protocol"]) {
+    const panel = document.getElementById(`tab-${name}`);
+    if (panel) panel.classList.toggle("hidden", tabName !== name);
+  }
 }
 
 function appendTerminal(text) {
@@ -2416,8 +2491,37 @@ document.addEventListener("keydown", (e) => {
     openCommandPalette();
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    const grid = document.getElementById("workspace-grid");
+    if (grid) grid.classList.remove("inspector-hidden");
+    selectInspectorTab("overview");
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    els.toggleInspectorBtn?.click();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+    e.preventDefault();
+    const grid = document.getElementById("workspace-grid");
+    if (grid) {
+      grid.classList.remove("inspector-hidden");
+      grid.classList.toggle("inspector-maximized");
+    }
+    return;
+  }
   if (e.key === "Escape") {
     closeComposerPopovers();
+  }
+});
+
+els.maximizeInspectorBtn?.addEventListener("click", () => {
+  const grid = document.getElementById("workspace-grid");
+  if (grid) {
+    grid.classList.remove("inspector-hidden");
+    grid.classList.toggle("inspector-maximized");
   }
 });
 

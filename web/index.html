@@ -295,21 +295,43 @@
         </div>
       </main>
 
-      <!-- Right Side Pane (Review Diffs / Terminal / Raw Protocol) -->
-      <aside class="inspector-pane" id="inspector-pane" aria-label="Review and logs">
+      <!-- Right Side Pane (Overview / Changes / Agents / Artifacts / Terminal / Protocol) -->
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Side panel">
         <div class="inspector-header">
           <div class="inspector-tabs" role="tablist">
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="overview">Overview</button>
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="diffs">Changes</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="agents">Agents</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="artifacts">Artifacts</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="terminal">Terminal</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="protocol">Protocol</button>
           </div>
-          <button type="button" id="close-inspector-btn" class="chrome-icon-btn" title="Close pane" aria-label="Close pane">&#x2715;</button>
+          <div class="inspector-header-actions">
+            <button type="button" id="maximize-inspector-btn" class="chrome-icon-btn" title="Maximize / restore side panel (Ctrl+Shift+M)" aria-label="Maximize side panel">&#x2922;</button>
+            <button type="button" id="close-inspector-btn" class="chrome-icon-btn" title="Close pane (Ctrl+Shift+B)" aria-label="Close pane">&#x2715;</button>
+          </div>
         </div>
 
         <div class="inspector-body scroller">
+          <section id="tab-overview" class="tab-panel hidden">
+            <div id="overview-container" class="inspector-list"></div>
+          </section>
+
           <section id="tab-diffs" class="tab-panel">
             <div id="diffs-container" class="inspector-list">
               <div class="empty-hint">No modified files in this conversation.</div>
+            </div>
+          </section>
+
+          <section id="tab-agents" class="tab-panel hidden">
+            <div id="agents-container" class="inspector-list">
+              <div class="empty-hint">No subagent runs in this conversation yet.</div>
+            </div>
+          </section>
+
+          <section id="tab-artifacts" class="tab-panel hidden">
+            <div id="artifacts-container" class="inspector-list">
+              <div class="empty-hint">No artifacts delivered in this conversation yet.</div>
             </div>
           </section>
 
