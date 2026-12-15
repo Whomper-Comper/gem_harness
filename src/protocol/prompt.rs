@@ -157,6 +157,7 @@ Available tools:
 - send_file: {{"tool":"send_file","path":"...","caption":"..."}} (delivers/previews a file to the user in the local UI)
 - request_continue: {{"tool":"request_continue","reason":"..."}} (asks the harness to automatically send a continue prompt so you can keep thinking or finish a large task)
 - ask_user: {{"tool":"ask_user","title":"...","questions":[{{"id":"q1","prompt":"...","type":"single_select","options":[{{"label":"Option A","description":"..."}}],"allow_custom":true}}]}} (pauses and shows an interactive question card to the user; types: single_select, multi_select, text)
+- invoke_subagent: {{"tool":"invoke_subagent","role":"research|coder|reviewer|browser","prompt":"...","model":null}} (spawns a secondary Gemini browser tab subagent with a clean context window, prompts it, and returns its response)
 
 Important rules:
 1. Prefer forward slashes (/) in file paths inside JSON to avoid Windows backslash escaping issues.

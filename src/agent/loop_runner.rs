@@ -1429,6 +1429,58 @@ impl AgentOrchestrator {
                         continue;
                     }
 
+                    // Multi-agent secondary-tab subagent orchestration
+                    if let ToolKind::InvokeSubagent {
+                        role,
+                        prompt,
+                        model,
+                    } = &call.kind
+                    {
+                        let sub_res = self
+                            .browser
+                            .run_subagent_tab(role, prompt, model.as_deref(), cancel_rx.clone())
+                            .await;
+                        let (status, summary, output) = match sub_res {
+                            Ok(turn) => (
+                                "succeeded".to_string(),
+                                format!("Subagent ({role}) completed ({} chars)", turn.text.len()),
+                                turn.text,
+                            ),
+                            Err(e) => (
+                                "failed".to_string(),
+                                format!("Subagent ({role}) failed"),
+                                e.to_string(),
+                            ),
+                        };
+                        let _ = self.store.update_tool_execution(
+                            &exec_rec.id,
+                            &status,
+                            Some(&summary),
+                            Some(&output),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        exec_rec.status = status.clone();
+                        exec_rec.summary = Some(summary.clone());
+                        exec_rec.output = Some(output.clone());
+                        exec_rec.finished_at = Some(Utc::now().to_rfc3339());
+                        self.emit(ServerEvent::ToolCallFinished {
+                            execution: exec_rec,
+                        });
+                        results.push(ToolResultEnvelope {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.kind.name().to_string(),
+                            status,
+                            exit_code: None,
+                            summary,
+                            output,
+                            log_path: None,
+                        });
+                        continue;
+                    }
+
                     // Hybrid danger confirmation gate
                     if let SafetyDecision::RequireApproval { reasons } = safety {
                         self.set_state(

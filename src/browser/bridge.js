@@ -1,5 +1,5 @@
 (() => {
-  const BRIDGE_VERSION = 3;
+  const BRIDGE_VERSION = 4;
   if (window.__geminiHarnessBridge && window.__geminiHarnessBridge.__version === BRIDGE_VERSION) {
     return true;
   }
@@ -398,7 +398,19 @@
     return "";
   }
 
-  async function waitForModelOptions(timeoutMs = 1200) {
+  async function waitForModelTrigger(timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const trig = firstMatch(S.model_picker_trigger, document, true);
+      if (trig && !trig.disabled && trig.getAttribute("aria-disabled") !== "true") {
+        return trig;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return firstMatch(S.model_picker_trigger, document, true);
+  }
+
+  async function waitForModelOptions(timeoutMs = 1800) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const els = queryAllFirst(S.model_picker_option, document).filter(isVisible);
@@ -406,6 +418,49 @@
       await new Promise((r) => setTimeout(r, 60));
     }
     return queryAllFirst(S.model_picker_option, document).filter(isVisible);
+  }
+
+  function detectTransientStatus(respEl) {
+    if (!respEl) return false;
+    const root = respEl.parentElement || respEl;
+    const spinnerSels = [
+      "mat-progress-spinner",
+      "mat-progress-bar",
+      "[role='progressbar']",
+      ".searching-indicator",
+      "[data-test-id='web-search-indicator']",
+      "[data-test-id='tool-call-progress']"
+    ];
+    for (const sel of spinnerSels) {
+      try {
+        const nodes = root.querySelectorAll(sel);
+        for (const n of nodes) {
+          if (isVisible(n)) return true;
+        }
+      } catch (_) {}
+    }
+    const statusSels = [
+      "[role='status']",
+      ".status-message",
+      ".tool-status",
+      ".search-status",
+      "tool-call-chip",
+      ".processing-state"
+    ];
+    const transientRe = /\b(searching the web|pesquisando na web|searching\.{0,3}|looking up|browsing|running code|analyzing|thinking\.{0,3}|generating)\b/i;
+    for (const sel of statusSels) {
+      try {
+        const nodes = root.querySelectorAll(sel);
+        for (const n of nodes) {
+          if (!isVisible(n)) continue;
+          const txt = (n.innerText || n.textContent || "").trim();
+          if (txt && txt.length <= 140 && transientRe.test(txt)) {
+            return true;
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
   }
 
   function closeModelMenuIfOpen(trigger) {
@@ -674,23 +729,27 @@
           thoughts: "",
           hasActionBar: false,
           isStreaming: Boolean(stopEl),
+          isTransientStatus: false,
           responseCount: 0,
         };
       }
       const targetIdx = index < 0 ? count - 1 : Math.min(index, count - 1);
-      const extracted = extractResponseElement(responses[targetIdx]);
+      const respEl = responses[targetIdx];
+      const extracted = extractResponseElement(respEl);
+      const isTransientStatus = detectTransientStatus(respEl);
       return {
         text: extracted.text,
         thoughts: extracted.thoughts || "",
         hasActionBar: extracted.hasActionBar,
         isStreaming: Boolean(stopEl),
+        isTransientStatus,
         responseCount: count,
       };
     },
 
     async listModels() {
+      const trigger = await waitForModelTrigger(3000);
       const activeBefore = readActiveModelLabel();
-      const trigger = firstMatch(S.model_picker_trigger, document, true);
       if (!trigger) {
         return {
           activeModel: activeBefore || "Gemini Web",
@@ -703,10 +762,15 @@
       let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
       let openedMenu = false;
       if (optionsEls.length === 0) {
-        trigger.scrollIntoView({ block: "nearest" });
-        trigger.click();
-        openedMenu = true;
-        optionsEls = await waitForModelOptions(1200);
+        for (let attempt = 0; attempt < 2 && optionsEls.length === 0; attempt++) {
+          trigger.scrollIntoView({ block: "nearest" });
+          trigger.click();
+          openedMenu = true;
+          optionsEls = await waitForModelOptions(1800);
+          if (optionsEls.length === 0 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
       }
 
       const activeNow = readActiveModelLabel() || activeBefore;
@@ -742,13 +806,18 @@
       let matched = false;
 
       if (q) {
-        const trigger = firstMatch(S.model_picker_trigger, document, true);
+        const trigger = await waitForModelTrigger(3000);
         if (trigger) {
           let optionsEls = queryAllFirst(S.model_picker_option, document).filter(isVisible);
           if (optionsEls.length === 0) {
-            trigger.scrollIntoView({ block: "nearest" });
-            trigger.click();
-            optionsEls = await waitForModelOptions(1200);
+            for (let attempt = 0; attempt < 2 && optionsEls.length === 0; attempt++) {
+              trigger.scrollIntoView({ block: "nearest" });
+              trigger.click();
+              optionsEls = await waitForModelOptions(1800);
+              if (optionsEls.length === 0 && attempt === 0) {
+                await new Promise((r) => setTimeout(r, 250));
+              }
+            }
           }
 
           let target = optionsEls.find((el) => {

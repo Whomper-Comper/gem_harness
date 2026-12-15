@@ -351,7 +351,9 @@ pub fn evaluate_safety_with_policy(
                 reasons.push(format!("Could not verify workspace boundary for path: {e}"));
             }
         },
-        ToolKind::RequestContinue { .. } | ToolKind::AskUser { .. } => {}
+        ToolKind::RequestContinue { .. }
+        | ToolKind::AskUser { .. }
+        | ToolKind::InvokeSubagent { .. } => {}
     }
 
     if reasons.is_empty() {

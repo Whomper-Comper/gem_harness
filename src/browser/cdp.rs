@@ -307,13 +307,36 @@ impl CdpClient {
 
 /// Minimal localhost HTTP/1.1 GET helper for Chrome's `/json/list` discovery endpoint.
 pub async fn list_cdp_targets(port: u16) -> Result<Vec<CdpTargetInfo>> {
-    let raw = http_get_localhost(port, "/json/list").await?;
+    let raw = http_request_localhost(port, "GET", "/json/list").await?;
     let targets: Vec<CdpTargetInfo> =
         serde_json::from_str(&raw).context("Failed to parse /json/list JSON")?;
     Ok(targets)
 }
 
-async fn http_get_localhost(port: u16, path: &str) -> Result<String> {
+/// Opens a new secondary browser tab in the running Chrome instance via CDP `/json/new`.
+pub async fn create_cdp_target(port: u16, url: &str) -> Result<CdpTargetInfo> {
+    let path = if url.trim().is_empty() {
+        "/json/new".to_string()
+    } else {
+        format!("/json/new?{}", url.trim())
+    };
+    let raw = match http_request_localhost(port, "PUT", &path).await {
+        Ok(r) if r.trim_start().starts_with('{') => r,
+        _ => http_request_localhost(port, "GET", &path).await?,
+    };
+    let target: CdpTargetInfo =
+        serde_json::from_str(&raw).context("Failed to parse /json/new JSON")?;
+    Ok(target)
+}
+
+/// Closes a secondary browser tab by target ID via CDP `/json/close/<id>`.
+pub async fn close_cdp_target(port: u16, target_id: &str) -> Result<()> {
+    let path = format!("/json/close/{target_id}");
+    let _ = http_request_localhost(port, "GET", &path).await;
+    Ok(())
+}
+
+async fn http_request_localhost(port: u16, method: &str, path: &str) -> Result<String> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect(("127.0.0.1", port)),
@@ -321,7 +344,8 @@ async fn http_get_localhost(port: u16, path: &str) -> Result<String> {
     .await
     .context("Timed out connecting to CDP HTTP endpoint")??;
 
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
 
     // Chrome's DevTools HTTP server often keeps HTTP/1.1 sockets open even when

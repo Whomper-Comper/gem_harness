@@ -18,6 +18,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "send_file",
     "request_continue",
     "ask_user",
+    "invoke_subagent",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +140,17 @@ pub enum ToolKind {
         #[serde(default)]
         questions: Vec<UserQuestionItem>,
     },
+    InvokeSubagent {
+        #[serde(default = "default_subagent_role")]
+        role: String,
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+}
+
+fn default_subagent_role() -> String {
+    "research".to_string()
 }
 
 fn default_dot() -> String {
@@ -167,6 +179,7 @@ impl ToolKind {
             ToolKind::SendFile { .. } => "send_file",
             ToolKind::RequestContinue { .. } => "request_continue",
             ToolKind::AskUser { .. } => "ask_user",
+            ToolKind::InvokeSubagent { .. } => "invoke_subagent",
         }
     }
 
@@ -194,6 +207,7 @@ impl ToolKind {
                 | ToolKind::SendFile { .. }
                 | ToolKind::RequestContinue { .. }
                 | ToolKind::AskUser { .. }
+                | ToolKind::InvokeSubagent { .. }
         )
     }
 }

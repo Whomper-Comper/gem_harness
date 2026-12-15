@@ -1038,3 +1038,39 @@ fn build6_optimized_prompt_live_quota_and_account_identity_cache_work() {
         Some("https://lh3.googleusercontent.com/a/example=s64")
     );
 }
+
+#[test]
+fn v04_step1_and_step2_subagent_protocol_works() {
+    use gemini_harness::protocol::{ToolKind, build_bootstrap_prompt, parse_response};
+    let tmp = TempDir::new().unwrap();
+    let prompt = build_bootstrap_prompt(tmp.path(), "Audit codebase with subagent");
+    assert!(prompt.contains("invoke_subagent"));
+
+    let parsed = parse_response(
+        r#"```antigravity-tool
+{"tool": "invoke_subagent", "role": "research", "prompt": "Summarize src/browser", "model": "2.5 Flash"}
+```"#,
+    );
+    assert_eq!(parsed.tool_calls.len(), 1);
+    match &parsed.tool_calls[0].kind {
+        ToolKind::InvokeSubagent {
+            role,
+            prompt,
+            model,
+        } => {
+            assert_eq!(role, "research");
+            assert_eq!(prompt, "Summarize src/browser");
+            assert_eq!(model.as_deref(), Some("2.5 Flash"));
+        }
+        other => panic!("Expected InvokeSubagent, got {other:?}"),
+    }
+    assert!(
+        !evaluate_safety_with_policy(
+            &parsed.tool_calls[0],
+            tmp.path(),
+            SafetyMode::FullAutoDangerGuard,
+            false
+        )
+        .requires_approval()
+    );
+}

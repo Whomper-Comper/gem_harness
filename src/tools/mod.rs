@@ -286,6 +286,10 @@ impl ToolExecutor {
                 "ask_user must be handled by AgentOrchestrator",
                 "ask_user was dispatched to ToolExecutor directly",
             ),
+            ToolKind::InvokeSubagent { .. } => ToolExecutionOutcome::failed(
+                "invoke_subagent must be handled by AgentOrchestrator",
+                "invoke_subagent was dispatched to ToolExecutor directly",
+            ),
         }
     }
 

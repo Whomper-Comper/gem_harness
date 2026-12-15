@@ -166,6 +166,8 @@ struct ExtractedResponse {
     thoughts: String,
     has_action_bar: bool,
     is_streaming: bool,
+    #[serde(default)]
+    is_transient_status: bool,
     response_count: usize,
 }
 
@@ -862,7 +864,11 @@ impl BrowserManager {
                     on_stream(last_text.clone());
                 }
 
-                if !last_text.trim().is_empty() {
+                if poll_res.is_transient_status {
+                    // Gemini is showing a transient status banner (e.g. "Searching the web")
+                    // or progress spinner mid-turn; never treat this as final completion.
+                    last_change = Instant::now();
+                } else if !last_text.trim().is_empty() {
                     if !poll_res.is_streaming {
                         let stable_needed = if poll_res.has_action_bar {
                             Duration::from_millis(1200)
@@ -884,7 +890,11 @@ impl BrowserManager {
                         });
                     }
                 }
-            } else if saw_response && !poll_res.is_streaming && !last_text.trim().is_empty() {
+            } else if saw_response
+                && !poll_res.is_streaming
+                && !poll_res.is_transient_status
+                && !last_text.trim().is_empty()
+            {
                 return Ok(GeminiTurnOutput {
                     text: last_text,
                     thoughts: last_thoughts,
@@ -995,6 +1005,179 @@ impl BrowserManager {
                 eval_js(backend, "window.__geminiHarnessBridge.clickStop()").await;
         }
         Ok(())
+    }
+
+    /// Spawns a secondary browser tab in the active Chrome CDP session, prompts a clean Gemini
+    /// subagent conversation, waits for completion, and closes the secondary tab.
+    pub async fn run_subagent_tab(
+        &self,
+        role: &str,
+        prompt: &str,
+        model: Option<&str>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<GeminiTurnOutput> {
+        let (engine, debug_port, default_url, selectors) = {
+            let g = self.inner.lock().await;
+            (
+                g.engine,
+                g.debug_port,
+                g.default_url.clone(),
+                g.selectors.clone(),
+            )
+        };
+
+        if engine != BrowserEngine::Chrome {
+            return Err(anyhow!(
+                "Secondary-tab subagents currently require Chrome CDP (--browser chrome)"
+            ));
+        }
+        let port = debug_port.ok_or_else(|| anyhow!("Browser is not running with a CDP port"))?;
+
+        let target = cdp::create_cdp_target(port, &default_url).await?;
+        let target_id = target.id.clone();
+        let ws_url = target
+            .ws_url
+            .ok_or_else(|| anyhow!("Secondary tab missing webSocketDebuggerUrl"))?;
+
+        let result: Result<GeminiTurnOutput> = async {
+            let client = cdp::CdpClient::connect(&ws_url).await?;
+            let backend = cdp_backend::CdpBackend::new(client);
+            let selectors_json = serde_json::to_string(&selectors)?;
+
+            // Wait for secondary tab to hydrate and expose composer
+            let ready_deadline = Instant::now() + Duration::from_secs(20);
+            let prev_count = loop {
+                if *cancel_rx.borrow() {
+                    return Err(anyhow!("Subagent aborted by user"));
+                }
+                if Instant::now() > ready_deadline {
+                    return Err(anyhow!("Timed out waiting for secondary subagent tab to load"));
+                }
+                let _ = backend.eval_js_value(BRIDGE_JS).await;
+                let _ = backend
+                    .eval_js_value(&format!(
+                        "window.__geminiHarnessBridge && window.__geminiHarnessBridge.setSelectors({selectors_json})"
+                    ))
+                    .await;
+                if let Ok(st) = eval_js::<BridgeState>(
+                    &backend,
+                    "window.__geminiHarnessBridge.inspectState()",
+                )
+                .await
+                {
+                    if st.needs_login {
+                        return Err(anyhow!("Google Sign-In required in secondary subagent tab"));
+                    }
+                    if st.ready {
+                        break st.response_count;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                let q_json = serde_json::to_string(m)?;
+                let _: Result<ModelSelectOutcome> = eval_js(
+                    &backend,
+                    &format!("window.__geminiHarnessBridge.selectModel({q_json}, '')"),
+                )
+                .await;
+            }
+
+            let full_prompt = format!(
+                "[SUBAGENT ROLE: {role}]\nProvide a concise, accurate, structured response for the parent agent.\n\n{prompt}"
+            );
+            let _: Result<bool> =
+                eval_js(&backend, "window.__geminiHarnessBridge.focusAndClearComposer()").await;
+            let text_json = serde_json::to_string(&full_prompt)?;
+            let pasted: bool = eval_js(
+                &backend,
+                &format!("window.__geminiHarnessBridge.pasteTextAtomic({text_json})"),
+            )
+            .await
+            .unwrap_or(false);
+            if !pasted {
+                backend.insert_text(&full_prompt).await?;
+            }
+            let _: Result<bool> =
+                eval_js(&backend, "window.__geminiHarnessBridge.notifyComposerInput()").await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let click_res: ClickSendResult =
+                eval_js(&backend, "window.__geminiHarnessBridge.clickSend()").await?;
+            if !click_res.clicked_button {
+                backend.dispatch_enter().await?;
+            }
+
+            // Poll secondary tab until completion
+            let start = Instant::now();
+            let max_wait = Duration::from_secs(180);
+            let mut last_text = String::new();
+            let mut last_thoughts = String::new();
+            let mut last_change = Instant::now();
+            let mut saw_response = false;
+
+            loop {
+                if *cancel_rx.borrow() {
+                    let _: Result<bool> =
+                        eval_js(&backend, "window.__geminiHarnessBridge.clickStop()").await;
+                    return Err(anyhow!("Subagent aborted by user"));
+                }
+                if start.elapsed() > max_wait {
+                    return Err(anyhow!("Subagent timed out after {}s", max_wait.as_secs()));
+                }
+                let poll_res: ExtractedResponse =
+                    eval_js(&backend, "window.__geminiHarnessBridge.extractResponse(-1)").await?;
+                if poll_res.response_count > prev_count {
+                    saw_response = true;
+                    if poll_res.thoughts != last_thoughts {
+                        last_thoughts = poll_res.thoughts.clone();
+                        last_change = Instant::now();
+                    }
+                    if poll_res.text != last_text {
+                        last_text = poll_res.text.clone();
+                        last_change = Instant::now();
+                    }
+                    if poll_res.is_transient_status {
+                        last_change = Instant::now();
+                    } else if !last_text.trim().is_empty() && !poll_res.is_streaming {
+                        let stable_needed = if poll_res.has_action_bar {
+                            Duration::from_millis(1000)
+                        } else {
+                            Duration::from_millis(2400)
+                        };
+                        if last_change.elapsed() >= stable_needed {
+                            return Ok(GeminiTurnOutput {
+                                text: last_text,
+                                thoughts: last_thoughts,
+                            });
+                        }
+                    }
+                } else if saw_response
+                    && !poll_res.is_streaming
+                    && !poll_res.is_transient_status
+                    && !last_text.trim().is_empty()
+                {
+                    return Ok(GeminiTurnOutput {
+                        text: last_text,
+                        thoughts: last_thoughts,
+                    });
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            let _: Result<bool> = eval_js(&backend, "window.__geminiHarnessBridge.clickStop()").await;
+                            return Err(anyhow!("Subagent aborted by user"));
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        let _ = cdp::close_cdp_target(port, &target_id).await;
+        result
     }
 
     /// Reads live quota / usage limits directly from Gemini Web's Settings -> Usage Limits view.
