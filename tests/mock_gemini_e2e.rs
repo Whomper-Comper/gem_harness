@@ -320,3 +320,264 @@ async fn mock_gemini_e2e_full_agent_loop_with_headless_chrome() {
     assert!(quota.session.est_input_tokens > 0);
     assert!(quota.session.est_output_tokens > 0);
 }
+
+struct ChildKillGuard(std::process::Child);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn web_ui_boots_and_syncs_live_ws_events() {
+    use gemini_harness::agent::{PendingApproval, ServerEvent};
+    use gemini_harness::browser::cdp::{CdpClient, list_cdp_targets};
+    use gemini_harness::config::HarnessConfig;
+    use gemini_harness::server::{AppState, build_router};
+    use gemini_harness::store::ToolExecutionRecord;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let Some(chrome_path) = detect_browser_path() else {
+        eprintln!(
+            "Skipping web_ui_boots_and_syncs_live_ws_events: no Chrome/Edge executable detected"
+        );
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let profile = tmp.path().join("ui-profile");
+    std::fs::create_dir_all(&profile).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let session = store
+        .create_session("UI Sync Test", &normalize_display_path(&ws))
+        .unwrap();
+    store
+        .add_message(&session.id, "user", "Initial user prompt", false, None)
+        .unwrap();
+    store
+        .insert_tool_execution(&ToolExecutionRecord {
+            id: "tc_sub_1".to_string(),
+            session_id: session.id.clone(),
+            turn_number: 1,
+            tool_name: "invoke_subagent".to_string(),
+            args_json: r#"{"role":"research","prompt":"audit"}"#.to_string(),
+            status: "succeeded".to_string(),
+            dangerous: false,
+            danger_reason: None,
+            summary: Some("Subagent (research) completed".to_string()),
+            output: Some("Looks good".to_string()),
+            log_path: None,
+            diff: None,
+            snapshot_id: None,
+            exit_code: Some(0),
+            created_at: "2026-12-16T19:00:00Z".to_string(),
+            finished_at: Some("2026-12-16T19:00:05Z".to_string()),
+        })
+        .unwrap();
+
+    let browser = BrowserManager::new(
+        chrome_path.clone(),
+        tmp.path().join("browser-profile"),
+        "https://gemini.google.com/app".to_string(),
+        SelectorsConfig::default(),
+        true,
+    );
+    let executor = ToolExecutor::new(
+        store.clone(),
+        data_dir.join("logs"),
+        data_dir.join("artifacts"),
+        30,
+    );
+    let orchestrator = AgentOrchestrator::new(
+        store.clone(),
+        browser.clone(),
+        executor,
+        session.id.clone(),
+        10,
+        14_000,
+        SafetyMode::FullAutoDangerGuard,
+    )
+    .with_policy(data_dir.clone(), false, 24_000, "medium".to_string());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui_port = listener.local_addr().unwrap().port();
+    let auth_token = "test_ui_launch_token_12345".to_string();
+
+    let cfg = HarnessConfig {
+        port: ui_port,
+        workspace_root: ws,
+        data_dir,
+        headless: true,
+        ..Default::default()
+    };
+
+    let router = build_router(AppState {
+        config: Arc::new(cfg),
+        store: store.clone(),
+        browser,
+        orchestrator: orchestrator.clone(),
+        auth_token: Arc::new(auth_token.clone()),
+    });
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    drop(cdp_listener);
+
+    let ui_url = format!("http://127.0.0.1:{ui_port}/?token={auth_token}");
+    let child = Command::new(&chrome_path)
+        .arg(format!("--remote-debugging-port={cdp_port}"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--headless=new")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--window-size=1280,900")
+        .arg(&ui_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child_guard = ChildKillGuard(child);
+
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for UI CDP target"
+            );
+            if let Ok(targets) = list_cdp_targets(cdp_port).await
+                && let Some(t) = targets
+                    .into_iter()
+                    .find(|t| t.target_type == "page" && t.ws_url.is_some())
+            {
+                break t.ws_url.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    };
+
+    let cdp = CdpClient::connect(&ws_url).await.unwrap();
+    cdp.enable_domains().await.unwrap();
+    let mut cdp_events = cdp.subscribe_events();
+
+    // Wait for UI boot & initial /api/state hydration
+    let boot_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        while let Ok(ev) = cdp_events.try_recv() {
+            assert_ne!(
+                ev.method, "Runtime.exceptionThrown",
+                "Uncaught JS exception in Web UI: {:?}",
+                ev.params
+            );
+        }
+        let ok: bool = cdp
+            .eval_js(
+                r#"Boolean(
+                    document.querySelectorAll('#sessions-list .session-item').length === 1 &&
+                    document.querySelectorAll('#overview-container .overview-tile').length === 4 &&
+                    document.querySelectorAll('.toast-error').length === 0 &&
+                    !document.getElementById('auth-dialog')?.open
+                )"#,
+            )
+            .await
+            .unwrap_or(false);
+        if ok {
+            break;
+        }
+        assert!(
+            Instant::now() < boot_deadline,
+            "Web UI failed to hydrate sessions/overview without errors"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Wait briefly for WebSocket subscription to register, then emit live events
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let live_msg = store
+        .add_message(&session.id, "assistant", "Live WS reply", false, None)
+        .unwrap();
+    orchestrator.emit(ServerEvent::MessageAdded { message: live_msg });
+    orchestrator.emit(ServerEvent::ConfirmationRequired {
+        approval: PendingApproval {
+            call_id: "tc_approve_test".to_string(),
+            session_id: session.id.clone(),
+            tool_name: "git_status".to_string(),
+            args_json: r#"{"path":"C:/other"}"#.to_string(),
+            reasons: vec!["Target path is outside workspace root".to_string()],
+        },
+    });
+
+    let ws_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Ok(ev) = cdp_events.try_recv() {
+            assert_ne!(
+                ev.method, "Runtime.exceptionThrown",
+                "Uncaught JS exception during WS event handling: {:?}",
+                ev.params
+            );
+        }
+        let synced: bool = cdp
+            .eval_js(
+                r#"Boolean(
+                    (document.getElementById('chat-stream')?.innerText || '').includes('Live WS reply') &&
+                    document.querySelectorAll('#chat-stream .approval-card').length === 1
+                )"#,
+            )
+            .await
+            .unwrap_or(false);
+        if synced {
+            break;
+        }
+        assert!(
+            Instant::now() < ws_deadline,
+            "Web UI did not render live WS MessageAdded + ConfirmationRequired"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Verify ResyncRequired reloads state cleanly without duplicating existing messages
+    store
+        .add_message(&session.id, "assistant", "Resynced message", false, None)
+        .unwrap();
+    orchestrator.emit(ServerEvent::ResyncRequired {
+        reason: "test lag".to_string(),
+    });
+
+    let resync_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resynced: bool = cdp
+            .eval_js(
+                r#"(() => {
+                    const txt = document.getElementById('chat-stream')?.innerText || '';
+                    const count = (txt.match(/Live WS reply/g) || []).length;
+                    return txt.includes('Resynced message') && count === 1;
+                })()"#,
+            )
+            .await
+            .unwrap_or(false);
+        if resynced {
+            break;
+        }
+        assert!(
+            Instant::now() < resync_deadline,
+            "Web UI did not handle ResyncRequired cleanly"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    server_handle.abort();
+}

@@ -718,32 +718,9 @@ impl AgentOrchestrator {
 
         // Prepend system bootstrap on Turn 1 (stored as internal for Raw Protocol view)
         let mut outbound_text = if is_first_turn {
-            let safety_mode = self.safety_mode().await;
-            let allow_self_edit = self.allow_self_edit().await;
-            let browser_snap = self.browser.snapshot().await;
-            let active_model_opt = session
-                .model_name
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    let bm = browser_snap.active_model.trim();
-                    if bm.is_empty() { None } else { Some(bm) }
-                });
-            let reasoning_str = session
-                .reasoning_level
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&self.default_reasoning);
-            let ctx = PromptContext {
-                workspace_root: &workspace_root,
-                data_dir: &self.data_dir,
-                safety_mode,
-                reasoning_level: reasoning_str,
-                model_name: active_model_opt,
-                allow_self_edit,
-                max_instruction_chars: self.max_instruction_chars,
-            };
-            let bootstrapped = build_bootstrap_prompt_rich(&ctx, &prompt);
+            let bootstrapped = self
+                .build_bootstrapped_prompt(&session, &workspace_root, &prompt)
+                .await;
             let raw_msg = self.store.add_message(
                 &session.id,
                 "system_bootstrap",
@@ -786,6 +763,89 @@ impl AgentOrchestrator {
             };
             self.set_state(&session.id, wait_state, auto_turn, None)
                 .await;
+
+            // Reconcile browser tab readiness & URL with this session before sending the user prompt
+            if auto_turn == 0
+                && let Ok(Some(tab)) = self
+                    .browser
+                    .wait_for_ready_tab(Duration::from_secs(10))
+                    .await
+                && !tab.needs_login
+                && !tab.rate_limited
+            {
+                let expected_url = session.gemini_chat_url.as_deref();
+                let expected_id = expected_url.and_then(crate::browser::extract_gemini_chat_id);
+                let tab_id = crate::browser::extract_gemini_chat_id(&tab.url);
+
+                if let (Some(exp_url), Some(exp_id)) = (expected_url, expected_id.as_deref()) {
+                    if !crate::browser::is_auth_or_internal_url(&tab.url)
+                        && tab_id.as_deref() != Some(exp_id)
+                    {
+                        tracing::info!(
+                            "Resyncing Gemini tab ({}) -> bound session chat ({})",
+                            tab.url,
+                            exp_url
+                        );
+                        if self.browser.navigate(exp_url).await.is_ok() {
+                            let _ = self
+                                .browser
+                                .wait_for_ready_tab(Duration::from_secs(12))
+                                .await;
+                        }
+                    }
+                } else if (is_first_turn && tab_id.is_some())
+                    || tab_id.as_deref().is_some_and(|tid| {
+                        self.store
+                            .find_session_id_by_chat_id(tid, &session.id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    })
+                {
+                    tracing::info!(
+                        "Starting fresh Gemini chat for session {} (leaving {})",
+                        session.id,
+                        tab.url
+                    );
+                    if self.browser.new_chat().await.is_ok() {
+                        let _ = self
+                            .browser
+                            .wait_for_ready_tab(Duration::from_secs(12))
+                            .await;
+                    }
+                    if !is_first_turn {
+                        let bootstrapped = self
+                            .build_bootstrapped_prompt(&session, &workspace_root, &prompt)
+                            .await;
+                        let raw_msg = self.store.add_message(
+                            &session.id,
+                            "system_bootstrap",
+                            &bootstrapped,
+                            true,
+                            None,
+                        )?;
+                        self.emit(ServerEvent::MessageAdded { message: raw_msg });
+                        outbound_text = bootstrapped;
+                    }
+                } else if !is_first_turn
+                    && expected_id.is_none()
+                    && tab.response_count == 0
+                    && crate::browser::is_bare_gemini_app_url(&tab.url)
+                {
+                    let bootstrapped = self
+                        .build_bootstrapped_prompt(&session, &workspace_root, &prompt)
+                        .await;
+                    let raw_msg = self.store.add_message(
+                        &session.id,
+                        "system_bootstrap",
+                        &bootstrapped,
+                        true,
+                        None,
+                    )?;
+                    self.emit(ServerEvent::MessageAdded { message: raw_msg });
+                    outbound_text = bootstrapped;
+                }
+            }
 
             // Send prompt + attachments to Gemini via CDP.
             // Large [TOOL_RESULTS] payloads are transported via an auto-deleting temp .md upload with inline fallback.
@@ -982,11 +1042,52 @@ impl AgentOrchestrator {
             }
 
             // Persist chat URL (critical after Turn 1 when /app becomes /app/<id>)
-            if let Some(current_url) = self.browser.get_current_url().await
+            let mut resolved_url = self.browser.get_current_url().await;
+            if session
+                .gemini_chat_url
+                .as_deref()
+                .and_then(crate::browser::extract_gemini_chat_id)
+                .is_none()
+                && resolved_url
+                    .as_deref()
+                    .is_some_and(crate::browser::is_bare_gemini_app_url)
+            {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let candidate = self.browser.get_current_url().await;
+                    if candidate
+                        .as_deref()
+                        .and_then(crate::browser::extract_gemini_chat_id)
+                        .is_some()
+                    {
+                        resolved_url = candidate;
+                        break;
+                    }
+                }
+            }
+            if let Some(current_url) = resolved_url
+                && !crate::browser::is_auth_or_internal_url(&current_url)
+                && !crate::browser::is_bare_gemini_app_url(&current_url)
                 && session.gemini_chat_url.as_deref() != Some(current_url.as_str())
             {
-                let _ = self.store.update_session_url(&session.id, &current_url);
-                session.gemini_chat_url = Some(current_url);
+                let collision =
+                    crate::browser::extract_gemini_chat_id(&current_url).and_then(|cid| {
+                        self.store
+                            .find_session_id_by_chat_id(&cid, &session.id)
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(other_sid) = collision {
+                    tracing::warn!(
+                        "Refusing to bind session {} to {} because it already belongs to session {}",
+                        session.id,
+                        current_url,
+                        other_sid
+                    );
+                } else {
+                    let _ = self.store.update_session_url(&session.id, &current_url);
+                    session.gemini_chat_url = Some(current_url);
+                }
             }
             if let Ok(tc) = self.store.increment_session_turn(&session.id) {
                 session.turn_count = tc;
@@ -1747,6 +1848,40 @@ impl AgentOrchestrator {
             outbound_text = auto_reply;
             outbound_attachments = next_attachments;
         }
+    }
+
+    async fn build_bootstrapped_prompt(
+        &self,
+        session: &SessionRecord,
+        workspace_root: &Path,
+        prompt: &str,
+    ) -> String {
+        let safety_mode = self.safety_mode().await;
+        let allow_self_edit = self.allow_self_edit().await;
+        let browser_snap = self.browser.snapshot().await;
+        let active_model_opt = session
+            .model_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let bm = browser_snap.active_model.trim();
+                if bm.is_empty() { None } else { Some(bm) }
+            });
+        let reasoning_str = session
+            .reasoning_level
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.default_reasoning);
+        let ctx = PromptContext {
+            workspace_root,
+            data_dir: &self.data_dir,
+            safety_mode,
+            reasoning_level: reasoning_str,
+            model_name: active_model_opt,
+            allow_self_edit,
+            max_instruction_chars: self.max_instruction_chars,
+        };
+        build_bootstrap_prompt_rich(&ctx, prompt)
     }
 
     async fn set_state(

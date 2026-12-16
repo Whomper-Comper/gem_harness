@@ -1099,3 +1099,105 @@ fn v04_step5_knowledge_base_fts5_works() {
     assert!(store.delete_knowledge_item(&item.id).unwrap());
     assert!(store.list_knowledge_items(10).unwrap().is_empty());
 }
+
+#[test]
+fn url_chat_id_and_orphan_tool_cleanup_work() {
+    use gemini_harness::browser::{
+        extract_gemini_chat_id, is_auth_or_internal_url, is_bare_gemini_app_url,
+    };
+    use gemini_harness::store::ToolExecutionRecord;
+
+    assert!(is_auth_or_internal_url(""));
+    assert!(is_auth_or_internal_url("about:blank"));
+    assert!(is_auth_or_internal_url(
+        "https://accounts.google.com/v3/signin/identifier"
+    ));
+    assert!(!is_auth_or_internal_url("https://gemini.google.com/app"));
+
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/app"));
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/u/1/app/"));
+    assert!(!is_bare_gemini_app_url(
+        "https://gemini.google.com/app/7f692cbad2b39812"
+    ));
+
+    assert_eq!(
+        extract_gemini_chat_id("https://gemini.google.com/app"),
+        None
+    );
+    assert_eq!(
+        extract_gemini_chat_id("https://gemini.google.com/app/7f692cbad2b39812"),
+        Some("7f692cbad2b39812".to_string())
+    );
+    assert_eq!(
+        extract_gemini_chat_id("https://gemini.google.com/u/1/app/593d7d0707dc01e5?pageId=none"),
+        Some("593d7d0707dc01e5".to_string())
+    );
+    assert_eq!(
+        extract_gemini_chat_id("http://127.0.0.1:41234/app/mock-chat-42"),
+        Some("mock-chat-42".to_string())
+    );
+
+    let store = Store::open_in_memory().unwrap();
+    let s1 = store.create_session("One", "C:/ws").unwrap();
+    let s2 = store.create_session("Two", "C:/ws").unwrap();
+    store
+        .update_session_url(&s1.id, "https://gemini.google.com/app/deceeb0066bae80b")
+        .unwrap();
+
+    assert_eq!(
+        store
+            .find_session_id_by_chat_id("deceeb0066bae80b", &s2.id)
+            .unwrap()
+            .as_deref(),
+        Some(s1.id.as_str())
+    );
+    assert_eq!(
+        store
+            .find_session_id_by_chat_id("deceeb0066bae80b", &s1.id)
+            .unwrap(),
+        None
+    );
+
+    let make_exec = |id: &str, status: &str| ToolExecutionRecord {
+        id: id.to_string(),
+        session_id: s1.id.clone(),
+        turn_number: 1,
+        tool_name: "git_status".to_string(),
+        args_json: "{}".to_string(),
+        status: status.to_string(),
+        dangerous: false,
+        danger_reason: None,
+        summary: None,
+        output: None,
+        log_path: None,
+        diff: None,
+        snapshot_id: None,
+        exit_code: None,
+        created_at: "2026-12-16T19:00:00Z".to_string(),
+        finished_at: None,
+    };
+    store
+        .insert_tool_execution(&make_exec("tc_wait", "awaiting_approval"))
+        .unwrap();
+    store
+        .insert_tool_execution(&make_exec("tc_run", "running"))
+        .unwrap();
+    store
+        .insert_tool_execution(&make_exec("tc_ok", "succeeded"))
+        .unwrap();
+
+    let cleaned = store.fail_orphaned_tool_executions().unwrap();
+    assert_eq!(cleaned, 2);
+
+    let execs = store.list_tool_executions(&s1.id).unwrap();
+    let status_of = |id: &str| {
+        execs
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.status.as_str())
+            .unwrap()
+    };
+    assert_eq!(status_of("tc_wait"), "failed");
+    assert_eq!(status_of("tc_run"), "failed");
+    assert_eq!(status_of("tc_ok"), "succeeded");
+}

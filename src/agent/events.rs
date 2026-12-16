@@ -157,6 +157,9 @@ pub enum ServerEvent {
         session_id: String,
         queue: Vec<QueuedMessage>,
     },
+    ResyncRequired {
+        reason: String,
+    },
     Error {
         session_id: Option<String>,
         message: String,

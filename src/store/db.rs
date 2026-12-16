@@ -439,6 +439,30 @@ impl Store {
         Ok(())
     }
 
+    /// Returns another session's ID if it is already bound to `chat_id` (excluding `exclude_session_id`).
+    pub fn find_session_id_by_chat_id(
+        &self,
+        chat_id: &str,
+        exclude_session_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, gemini_chat_url FROM sessions
+             WHERE id != ?1 AND gemini_chat_url IS NOT NULL
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![exclude_session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, url) = row?;
+            if crate::browser::extract_gemini_chat_id(&url).as_deref() == Some(chat_id) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn update_session_title(&self, id: &str, title: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("store lock poisoned");
@@ -626,6 +650,22 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Marks any `running` or `awaiting_approval` tool rows left over from a previous process
+    /// as `failed` so restarted sessions do not appear stuck awaiting unreachable approvals.
+    pub fn fail_orphaned_tool_executions(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let changed = conn.execute(
+            "UPDATE tool_executions
+             SET status = 'failed',
+                 summary = COALESCE(summary, 'Interrupted: harness restarted before completion'),
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status IN ('running', 'awaiting_approval')",
+            params![now],
+        )?;
+        Ok(changed)
     }
 
     pub fn list_tool_executions(&self, session_id: &str) -> Result<Vec<ToolExecutionRecord>> {

@@ -173,6 +173,9 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 }
 
 const SESSION_TOKEN_KEY = "gh_launch_token";
+let wsHasConnectedOnce = false;
+let resyncInFlight = false;
+let resyncPending = false;
 
 function getSessionToken() {
   try {
@@ -577,6 +580,7 @@ function renderTopAndComposerChrome() {
     els.sendBtn.classList.remove("hidden");
     els.sendBtn.title = isActive ? "Queue message (runs next)" : "Send prompt (Enter)";
     els.sendBtn.classList.toggle("queue-mode", isActive);
+    syncAgentActivityBar();
   }
 
   if (state.browser) {
@@ -714,15 +718,7 @@ function renderSidebar() {
     right.append(age, delBtn);
     li.append(titleSpan, right);
 
-    li.addEventListener("click", async () => {
-      if (s.id === state.activeSessionId) return;
-      try {
-        await api(`/api/sessions/${encodeURIComponent(s.id)}/switch`, { method: "POST" });
-        await loadFullState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
+    li.addEventListener("click", () => switchSession(s.id));
 
     els.sessionsList.appendChild(li);
   }
@@ -1366,7 +1362,7 @@ function renderInspector() {
   // Overview quick-launcher tiles
   if (els.overviewContainer) {
     els.overviewContainer.replaceChildren();
-    const subagentRuns = (state.toolExecutions || []).filter((t) => t.tool_name === "invoke_subagent");
+    const subagentRuns = getToolExecutionsList().filter((t) => t.tool_name === "invoke_subagent");
     const artifacts = state.artifacts || [];
     const grid = document.createElement("div");
     grid.className = "overview-grid";
@@ -1390,7 +1386,7 @@ function renderInspector() {
   // Subagents tab
   if (els.agentsContainer) {
     els.agentsContainer.replaceChildren();
-    const subagentRuns = (state.toolExecutions || []).filter((t) => t.tool_name === "invoke_subagent");
+    const subagentRuns = getToolExecutionsList().filter((t) => t.tool_name === "invoke_subagent");
     if (subagentRuns.length === 0) {
       const hint = document.createElement("div");
       hint.className = "empty-hint muted";
@@ -1498,6 +1494,82 @@ async function uploadFiles(fileList) {
   }
 }
 
+function getToolExecutionsList() {
+  if (state.toolExecutions instanceof Map) {
+    return Array.from(state.toolExecutions.values());
+  }
+  return Array.isArray(state.toolExecutions) ? state.toolExecutions : [];
+}
+
+function upsertById(list, item, prepend = false) {
+  if (!item || item.id == null) {
+    if (prepend) list.unshift(item);
+    else list.push(item);
+    return;
+  }
+  const idx = list.findIndex((x) => x && x.id === item.id);
+  if (idx >= 0) {
+    list[idx] = item;
+  } else if (prepend) {
+    list.unshift(item);
+  } else {
+    list.push(item);
+  }
+}
+
+function safeRender(name, fn) {
+  try {
+    fn();
+  } catch (err) {
+    console.error(`Render error (${name}):`, err);
+    showToast(`UI render warning (${name}): ${(err && err.message) || err}`, "error");
+  }
+}
+
+function syncAgentActivityBar() {
+  if (!state.agent) return;
+  const st = state.agent.state;
+  if (st === "waiting_for_gemini" || st === "auto_replying") {
+    els.streamingBar.classList.remove("hidden");
+    if (!els.streamingPreview.textContent) {
+      els.streamingLabel.textContent = st === "auto_replying" ? "Submitting tool output…" : "Thinking…";
+    }
+  } else if (st === "idle" || st === "paused" || st === "error") {
+    els.streamingBar.classList.add("hidden");
+    els.streamingPreview.textContent = "";
+    hideLiveThoughtCard();
+  }
+}
+
+async function switchSession(sessionId) {
+  if (!sessionId || sessionId === state.activeSessionId) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(sessionId)}/switch`, { method: "POST" });
+    await loadFullState();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function scheduleStateResync() {
+  if (resyncInFlight) {
+    resyncPending = true;
+    return;
+  }
+  resyncInFlight = true;
+  try {
+    await loadFullState();
+  } catch (err) {
+    console.error("State resync error:", err);
+  } finally {
+    resyncInFlight = false;
+    if (resyncPending) {
+      resyncPending = false;
+      scheduleStateResync();
+    }
+  }
+}
+
 function handleServerEvent(ev) {
   switch (ev.type) {
     case "browser_state_changed":
@@ -1529,13 +1601,13 @@ function handleServerEvent(ev) {
       break;
     case "message_added":
       if (ev.message.session_id === state.activeSessionId) {
-        state.rawMessages.push(ev.message);
+        upsertById(state.rawMessages, ev.message);
         if (!ev.message.internal) {
           hideLiveThoughtCard();
-          state.messages.push(ev.message);
+          upsertById(state.messages, ev.message);
           renderTimeline();
         }
-        renderInspector();
+        safeRender("inspector", renderInspector);
       }
       break;
     case "thinking_delta":
@@ -1591,6 +1663,7 @@ function handleServerEvent(ev) {
           appendTerminal(`\n$ ${summarizeArgs("run_command", ev.execution.args_json)}\n`);
         }
         renderTimeline();
+        safeRender("inspector", renderInspector);
       }
       break;
     case "tool_output_chunk":
@@ -1634,20 +1707,25 @@ function handleServerEvent(ev) {
         state.toolExecutions.set(ev.execution.id, ev.execution);
         state.pendingApprovals.delete(ev.execution.id);
         renderTimeline();
+        safeRender("inspector", renderInspector);
       }
       break;
     case "file_diff":
       if (ev.session_id === state.activeSessionId) {
-        state.snapshots.unshift(ev.snapshot);
+        upsertById(state.snapshots, ev.snapshot, true);
         renderTopAndComposerChrome();
-        renderInspector();
+        safeRender("inspector", renderInspector);
       }
       break;
     case "delivered_file":
       if (ev.session_id === state.activeSessionId) {
-        state.artifacts.unshift(ev.artifact);
+        upsertById(state.artifacts, ev.artifact, true);
         renderTimeline();
+        safeRender("inspector", renderInspector);
       }
+      break;
+    case "resync_required":
+      scheduleStateResync();
       break;
     case "session_updated": {
       const idx = state.sessions.findIndex((s) => s.id === ev.session.id);
@@ -1681,10 +1759,18 @@ function connectWebSocket() {
   const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
   const ws = new WebSocket(`${proto}//${location.host}/ws${qs}`);
   state.ws = ws;
+  ws.addEventListener("open", () => {
+    if (wsHasConnectedOnce) {
+      scheduleStateResync();
+    }
+    wsHasConnectedOnce = true;
+  });
   ws.addEventListener("message", (msg) => {
     try {
       handleServerEvent(JSON.parse(msg.data));
-    } catch {}
+    } catch (err) {
+      console.error("WS event handler error:", err);
+    }
   });
   ws.addEventListener("close", () => {
     setTimeout(() => {
@@ -1718,10 +1804,10 @@ async function loadFullState() {
   );
 
   hideLiveThoughtCard();
-  renderTopAndComposerChrome();
-  renderSidebar();
-  renderTimeline();
-  renderInspector();
+  safeRender("chrome", renderTopAndComposerChrome);
+  safeRender("sidebar", renderSidebar);
+  safeRender("timeline", renderTimeline);
+  safeRender("inspector", renderInspector);
 }
 
 function hideLiveThoughtCard() {
@@ -2607,13 +2693,13 @@ function openCommandPalette() {
 const jumpLatestBtn = document.getElementById("jump-latest-btn");
 const jumpLatestIcon = document.getElementById("jump-latest-icon");
 if (jumpLatestIcon) jumpLatestIcon.innerHTML = iconHtml("arrowDown");
-if (jumpLatestBtn && els.chatScroll) {
-  els.chatScroll.addEventListener("scroll", () => {
-    const dist = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight;
+if (jumpLatestBtn && els.chatStream) {
+  els.chatStream.addEventListener("scroll", () => {
+    const dist = els.chatStream.scrollHeight - els.chatStream.scrollTop - els.chatStream.clientHeight;
     jumpLatestBtn.classList.toggle("hidden", dist < 160);
   });
   jumpLatestBtn.addEventListener("click", () => {
-    els.chatScroll.scrollTo({ top: els.chatScroll.scrollHeight, behavior: "smooth" });
+    els.chatStream.scrollTo({ top: els.chatStream.scrollHeight, behavior: "smooth" });
   });
 }
 
@@ -2922,6 +3008,12 @@ els.composerForm.addEventListener("submit", async (e) => {
   renderStagedUploads();
 
   try {
+    if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+      connectWebSocket();
+    }
+    if (state.ws && state.ws.readyState !== WebSocket.OPEN) {
+      showToast("Reconnecting live updates…", "info", 2500);
+    }
     await api("/api/agent/prompt", {
       method: "POST",
       body: JSON.stringify({
@@ -2954,8 +3046,19 @@ els.composerForm.addEventListener("submit", async (e) => {
       openAuthDialog();
       return;
     }
-    await loadFullState();
-    connectWebSocket();
+    let authFailed = false;
+    try {
+      await loadFullState();
+    } catch (loadErr) {
+      if (String((loadErr && loadErr.message) || "").includes("Authentication required")) {
+        authFailed = true;
+      }
+      throw loadErr;
+    } finally {
+      if (!authFailed) {
+        connectWebSocket();
+      }
+    }
   } catch (err) {
     console.error("Init error:", err);
     if (String((err && err.message) || "").includes("Authentication required")) {

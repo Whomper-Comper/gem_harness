@@ -139,6 +139,15 @@ async fn main() -> Result<()> {
     }
 
     let store = Store::open(&config.db_path())?;
+    match store.fail_orphaned_tool_executions() {
+        Ok(n) if n > 0 => {
+            tracing::info!("Marked {n} interrupted tool execution(s) from prior run as failed");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("Failed to clean up orphaned tool executions: {e}");
+        }
+    }
 
     // Self-repo protection on startup: if launched from gemini-harness without --workspace or --allow-self-edit,
     // automatically switch to the most recent non-harness workspace or the isolated scratch workspace.
@@ -302,7 +311,34 @@ async fn main() -> Result<()> {
                     last_url = snap.current_url.clone();
                     last_email = snap.account_email.clone();
                     last_avatar = snap.account_avatar_url.clone();
-                    o_mon.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                    o_mon.emit(ServerEvent::BrowserStateChanged {
+                        snapshot: snap.clone(),
+                    });
+                }
+                if !o_mon.is_running().await
+                    && let Some(chat_id) =
+                        gemini_harness::browser::extract_gemini_chat_id(&snap.current_url)
+                {
+                    let active_sid = o_mon.active_session_id().await;
+                    if let Ok(Some(mut sess)) = s_mon.get_session(&active_sid)
+                        && sess.turn_count > 0
+                        && sess
+                            .gemini_chat_url
+                            .as_deref()
+                            .and_then(gemini_harness::browser::extract_gemini_chat_id)
+                            .is_none()
+                        && s_mon
+                            .find_session_id_by_chat_id(&chat_id, &sess.id)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        && s_mon
+                            .update_session_url(&sess.id, &snap.current_url)
+                            .is_ok()
+                    {
+                        sess.gemini_chat_url = Some(snap.current_url.clone());
+                        o_mon.emit(ServerEvent::SessionUpdated { session: sess });
+                    }
                 }
             }
         });

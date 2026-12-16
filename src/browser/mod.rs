@@ -24,6 +24,67 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
+#[derive(Debug, Clone)]
+pub struct TabSyncInfo {
+    pub url: String,
+    pub response_count: usize,
+    pub ready: bool,
+    pub needs_login: bool,
+    pub rate_limited: bool,
+}
+
+/// Returns `true` for blank, browser-internal, or Google sign-in URLs that must
+/// never be persisted as a Gemini conversation URL.
+pub fn is_auth_or_internal_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("about:")
+        || lower.starts_with("chrome:")
+        || lower.starts_with("chrome-extension:")
+        || lower.starts_with("devtools:")
+        || lower.contains("accounts.google.com")
+        || lower.contains("/servicelogin")
+}
+
+/// Extracts the permanent Gemini conversation ID from `/app/<id>` or `/u/<n>/app/<id>`.
+pub fn extract_gemini_chat_id(url: &str) -> Option<String> {
+    if is_auth_or_internal_url(url) {
+        return None;
+    }
+    let base = url.trim().split(['?', '#']).next().unwrap_or("");
+    let after_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
+    let (_, path) = after_scheme.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let app_pos = segs.iter().rposition(|s| *s == "app")?;
+    if app_pos + 2 != segs.len() {
+        return None;
+    }
+    let id = segs[app_pos + 1].trim();
+    if id.is_empty() || id.eq_ignore_ascii_case("new") {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Returns `true` when the URL points to the bare `/app` (or `/u/<n>/app`) landing page
+/// without a specific conversation ID.
+pub fn is_bare_gemini_app_url(url: &str) -> bool {
+    if is_auth_or_internal_url(url) {
+        return false;
+    }
+    let base = url.trim().split(['?', '#']).next().unwrap_or("");
+    let after_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
+    let Some((_, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.last().copied() == Some("app")
+}
+
 const BRIDGE_JS: &str = include_str!("bridge.js");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -538,6 +599,87 @@ impl BrowserManager {
             None
         } else {
             Some(g.current_url.clone())
+        }
+    }
+
+    /// Polls the attached tab until its composer is ready (or login/rate-limit is detected).
+    /// Returns `Ok(None)` if the browser is stopped and not running.
+    pub async fn wait_for_ready_tab(&self, timeout: Duration) -> Result<Option<TabSyncInfo>> {
+        let deadline = Instant::now() + timeout;
+        let mut last_info: Option<TabSyncInfo> = None;
+
+        loop {
+            let step = {
+                let mut g = self.inner.lock().await;
+                if g.backend.is_none() && g.debug_port.is_none() {
+                    return Ok(None);
+                }
+                let prep = match Self::reattach_backend_if_needed_inner(&mut g).await {
+                    Ok(()) => match Self::ensure_bridge_inner(&g).await {
+                        Ok(()) => Ok(()),
+                        Err(e)
+                            if is_cdp_closed_err(&e)
+                                && Self::force_reattach_backend_inner(&mut g).await.is_ok() =>
+                        {
+                            Self::ensure_bridge_inner(&g).await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                match prep {
+                    Ok(()) => match Self::inspect_bridge_state_inner(&g).await {
+                        Ok(st) => {
+                            if !st.url.is_empty() {
+                                g.current_url = st.url.clone();
+                            }
+                            if !st.active_model.trim().is_empty() {
+                                g.active_model = st.active_model.clone();
+                            }
+                            g.status = if st.needs_login {
+                                BrowserStatus::NeedsLogin
+                            } else if st.rate_limited {
+                                BrowserStatus::RateLimited(
+                                    st.rate_limit_message
+                                        .clone()
+                                        .unwrap_or_else(|| "Rate limit reached".to_string()),
+                                )
+                            } else if st.ready {
+                                BrowserStatus::Ready
+                            } else {
+                                BrowserStatus::Starting
+                            };
+                            Ok(TabSyncInfo {
+                                url: st.url,
+                                response_count: st.response_count,
+                                ready: st.ready,
+                                needs_login: st.needs_login,
+                                rate_limited: st.rate_limited,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+
+            match step {
+                Ok(info) => {
+                    let done = info.ready || info.needs_login || info.rate_limited;
+                    last_info = Some(info);
+                    if done || Instant::now() >= deadline {
+                        return Ok(last_info);
+                    }
+                }
+                Err(e) if is_transient_nav_err(&e) || is_cdp_closed_err(&e) => {
+                    if Instant::now() >= deadline {
+                        return Ok(last_info);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 

@@ -336,7 +336,16 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let ev = ServerEvent::ResyncRequired {
+                        reason: format!("Missed {skipped} live event(s); resyncing state."),
+                    };
+                    if let Ok(txt) = serde_json::to_string(&ev)
+                        && sink.send(Message::Text(txt.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
