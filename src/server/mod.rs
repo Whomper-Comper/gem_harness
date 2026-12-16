@@ -71,6 +71,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/quota/reset", post(reset_quota_api))
         .route("/api/instructions", get(get_instructions_api))
         .route("/api/instructions/save", post(save_instructions_api))
+        .route(
+            "/api/knowledge",
+            get(list_knowledge_api).post(upsert_knowledge_api),
+        )
+        .route("/api/knowledge/{id}", delete(delete_knowledge_api))
         .route("/api/browser/toggle-headless", post(toggle_headless))
         .route("/api/browser/open-url", post(open_browser_url))
         .route("/api/browser/refresh-health", post(refresh_browser_health))
@@ -196,7 +201,7 @@ async fn serve_index(
     if let Some(tok) = params.get("token")
         && constant_time_eq(tok.trim(), &state.auth_token)
     {
-        let mut resp = Redirect::to("/").into_response();
+        let mut resp = Redirect::to(&format!("/#token={}", state.auth_token)).into_response();
         resp.headers_mut()
             .insert(header::SET_COOKIE, session_cookie_header(&state.auth_token));
         return resp;
@@ -275,13 +280,17 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if !validate_host(&headers, state.config.port)
         || !validate_origin(&headers, state.config.port, true)
     {
         return (StatusCode::FORBIDDEN, "Forbidden WebSocket origin").into_response();
     }
-    if !is_authenticated(&headers, &state.auth_token) {
+    let query_authed = params
+        .get("token")
+        .is_some_and(|tok| constant_time_eq(tok.trim(), &state.auth_token));
+    if !is_authenticated(&headers, &state.auth_token) && !query_authed {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
@@ -1845,6 +1854,82 @@ async fn connect_create_conversation(
             },
         )
         .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct KnowledgeQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct UpsertKnowledgeBody {
+    id: Option<String>,
+    title: String,
+    #[serde(default)]
+    kind: Option<String>,
+    content: String,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+}
+
+async fn list_knowledge_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<KnowledgeQuery>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(50);
+    let res = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(query) => state.store.search_knowledge_items(query, limit),
+        None => state.store.list_knowledge_items(limit),
+    };
+    match res {
+        Ok(items) => axum::Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn upsert_knowledge_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<UpsertKnowledgeBody>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    if body.title.trim().is_empty() || body.content.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "title and content are required");
+    }
+    match state.store.upsert_knowledge_item(
+        body.id.as_deref(),
+        &body.title,
+        body.kind.as_deref().unwrap_or("explicit"),
+        &body.content,
+        body.tags.as_deref().unwrap_or(""),
+        body.pinned,
+    ) {
+        Ok(item) => axum::Json(serde_json::json!({ "item": item })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_knowledge_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.store.delete_knowledge_item(&id) {
+        Ok(deleted) => axum::Json(serde_json::json!({ "deleted": deleted })).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

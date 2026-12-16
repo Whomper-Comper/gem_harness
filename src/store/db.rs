@@ -54,9 +54,22 @@ pub struct CooldownRecord {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeItemRecord {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub content: String,
+    pub tags: String,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 const SESSION_COLS: &str = "id, title, workspace_root, gemini_chat_url, turn_count, created_at, updated_at, model_name, reasoning_level";
 const MESSAGE_COLS: &str =
     "id, session_id, role, content, internal, attachments_json, created_at, thoughts";
+const KNOWLEDGE_COLS: &str = "id, title, kind, content, tags, pinned, created_at, updated_at";
 
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
@@ -82,6 +95,19 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
         attachments_json: row.get(5)?,
         created_at: row.get(6)?,
         thoughts: row.get(7)?,
+    })
+}
+
+fn map_knowledge_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeItemRecord> {
+    Ok(KnowledgeItemRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        kind: row.get(2)?,
+        content: row.get(3)?,
+        tags: row.get(4)?,
+        pinned: row.get::<_, i64>(5)? != 0,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
@@ -295,6 +321,39 @@ impl Store {
             END;
             CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
                 DELETE FROM messages_fts WHERE message_id = old.id;
+            END;
+
+            CREATE TABLE IF NOT EXISTS knowledge_items (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'explicit',
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_knowledge_updated
+                ON knowledge_items(pinned DESC, updated_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_items_fts USING fts5(
+                title,
+                content,
+                tags,
+                kind UNINDEXED,
+                item_id UNINDEXED
+            );
+            CREATE TRIGGER IF NOT EXISTS knowledge_items_ai AFTER INSERT ON knowledge_items BEGIN
+                INSERT INTO knowledge_items_fts(title, content, tags, kind, item_id)
+                VALUES (new.title, new.content, new.tags, new.kind, new.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS knowledge_items_au AFTER UPDATE ON knowledge_items BEGIN
+                DELETE FROM knowledge_items_fts WHERE item_id = old.id;
+                INSERT INTO knowledge_items_fts(title, content, tags, kind, item_id)
+                VALUES (new.title, new.content, new.tags, new.kind, new.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS knowledge_items_ad AFTER DELETE ON knowledge_items BEGIN
+                DELETE FROM knowledge_items_fts WHERE item_id = old.id;
             END;
             "#,
         )?;
@@ -1161,6 +1220,141 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub fn upsert_knowledge_item(
+        &self,
+        id: Option<&str>,
+        title: &str,
+        kind: &str,
+        content: &str,
+        tags: &str,
+        pinned: bool,
+    ) -> Result<KnowledgeItemRecord> {
+        let item_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let item_kind = {
+            let trimmed = kind.trim();
+            if trimmed.is_empty() {
+                "explicit"
+            } else {
+                trimmed
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO knowledge_items (id, title, kind, content, tags, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 kind = excluded.kind,
+                 content = excluded.content,
+                 tags = excluded.tags,
+                 pinned = excluded.pinned,
+                 updated_at = excluded.updated_at",
+            params![
+                item_id,
+                title.trim(),
+                item_kind,
+                content,
+                tags.trim(),
+                if pinned { 1 } else { 0 },
+                now,
+                now
+            ],
+        )?;
+        let rec = conn.query_row(
+            &format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_items WHERE id = ?1"),
+            params![item_id],
+            map_knowledge_item,
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_knowledge_items(&self, limit: usize) -> Result<Vec<KnowledgeItemRecord>> {
+        let lim = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KNOWLEDGE_COLS} FROM knowledge_items
+             ORDER BY pinned DESC, updated_at DESC
+             LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![lim], map_knowledge_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_knowledge_items(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<KnowledgeItemRecord>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.list_knowledge_items(limit);
+        }
+        let lim = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let fts_sql =
+            "SELECT k.id, k.title, k.kind, k.content, k.tags, k.pinned, k.created_at, k.updated_at
+                       FROM knowledge_items_fts
+                       JOIN knowledge_items k ON k.id = knowledge_items_fts.item_id
+                       WHERE knowledge_items_fts MATCH ?1
+                       ORDER BY k.pinned DESC, bm25(knowledge_items_fts), k.updated_at DESC
+                       LIMIT ?2";
+        if let Ok(mut stmt) = conn.prepare(fts_sql)
+            && let Ok(rows) = stmt.query_map(params![q, lim], map_knowledge_item)
+        {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for r in rows {
+                match r {
+                    Ok(item) => out.push(item),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(out);
+            }
+        }
+
+        // Fall back to escaped LIKE when FTS5 syntax rejects punctuation in raw user queries.
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KNOWLEDGE_COLS} FROM knowledge_items
+             WHERE title LIKE ?1 ESCAPE '\\'
+                OR content LIKE ?1 ESCAPE '\\'
+                OR tags LIKE ?1 ESCAPE '\\'
+                OR kind LIKE ?1 ESCAPE '\\'
+             ORDER BY pinned DESC, updated_at DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![pattern, lim], map_knowledge_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_knowledge_item(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let changed = conn.execute("DELETE FROM knowledge_items WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
     }
 }
 

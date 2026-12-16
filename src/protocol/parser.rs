@@ -495,7 +495,7 @@ fn parse_tool_block(
 }
 
 /// Best-effort repair for three very common LLM JSON mistakes on Windows:
-/// 1) Unescaped backslashes in Windows paths inside JSON strings (`"C:\Users\..."`).
+/// 1) Unescaped backslashes in Windows paths inside JSON strings (`"C:\Projects\..."`).
 /// 2) Raw unescaped newlines/tabs inside JSON string values.
 /// 3) Trailing commas before `}` or `]`.
 fn repair_json(input: &str) -> String {

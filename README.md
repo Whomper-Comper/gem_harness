@@ -6,6 +6,7 @@ A single-binary Rust local agentic coding and automation harness backed by your 
 
 - **Antigravity-Style Local Web UI** (`http://127.0.0.1:3141`, or standalone borderless window with `--app`):
   - Clean chat stream with collapsible `<details>` tool-execution cards, live streaming command output, Markdown tables, syntax-highlighted code blocks (`web/highlight.js`), inline colorized unified diffs, and 1-click **Revert** via pre-edit SQLite snapshots.
+  - Tabbed right-hand side panel (**Overview**, **Changes**, **Agents**, **Artifacts**, **Terminal**, **Protocol**) with `Ctrl+Shift+B` toggle / `Ctrl+Shift+M` maximize, plus interactive text/code artifact **Preview**, **Comment in Chat** quoting, and **Export PDF**.
   - Native branding & SVG/PNG/ICO app icons (`build.rs` `winresource`, `/favicon.ico`, `web/icons.js`), non-blocking dark toasts and `<dialog>` modals, vertical tool rail, and `Ctrl+K` command palette.
   - **Live Reasoning & Thought Dropdowns**: Dual-channel DOM extraction streams live `<model-thoughts>` reasoning into an expandable `Thinking…` card while keeping decoy tool blocks inside thoughts strictly quarantined from the tool parser, then auto-collapses into `Thought process` above each assistant reply.
   - Hides Turn-1 system bootstrap boilerplate and automatic `[TOOL_RESULTS]` replies from the default stream while keeping them inspectable in the **Protocol** inspector tab.
@@ -19,7 +20,7 @@ A single-binary Rust local agentic coding and automation harness backed by your 
   - Mutating tools (`write_file`, `edit_file`, `multi_edit_file`, `run_command`) targeting `gemini-harness` require explicit Danger Guard approval unless unlocked via `--allow-self-edit` or the Workspace modal toggle.
   - 1-click recent workspace switching, `library.json` workspace picker, and **Create New Project** (`git init` + starter `AGENTS.md`).
   - **`@file` Fuzzy Autocomplete & Auto-Attach (`src/tools/auto_attach.rs`)**: Type `@` to fuzzy-pick workspace files or reference files/screenshots naturally, with SHA-256 deduplication per thread.
-  - **SQLite WAL + FTS5 Search & Export**: Full-text session search, WebSocket sequence-number gap replay, and `/export` + `/handoff` session exports.
+  - **SQLite WAL + FTS5 Search, Knowledge Base & Export**: Full-text session search, `knowledge_items` FTS5 store (`/api/knowledge`), WebSocket sequence-number gap replay, and `/export` + `/handoff` session exports.
 - **Global & Workspace `AGENTS.md` Rules Inspector**:
   - Automatically discovers, deduplicates, and merges `~/.antigravity/AGENTS.md`, `~/.antigravity/rules/*.md`, `~/.gemini/GEMINI.md`, `%LOCALAPPDATA%\gemini-harness\AGENTS.md`, and workspace `AGENTS.md` / `.antigravity/rules/*.md` (supporting YAML frontmatter `name`, `enabled`, `always_apply`).
   - Built-in **Rules** modal lets you inspect active instruction layers and edit/save Global or Workspace `AGENTS.md` live.
@@ -37,12 +38,12 @@ A single-binary Rust local agentic coding and automation harness backed by your 
   - `git_status`, `git_diff`, `run_verify` (repo inspection and project verification runner)
   - `list_dir`, `search_files` (`.gitignore`-aware pure Rust via `ignore` + `regex`)
   - `attach_file` (uploads local files directly into `gemini.google.com`) and `send_file` (delivers previewable/downloadable artifacts to the local Web UI)
-  - `request_continue` and `ask_user` for controlled multi-step execution
+  - `invoke_subagent` (runs delegated `research` / subagent prompts in secondary browser tabs), `request_continue`, and `ask_user` for controlled multi-step execution
 - **`Discord-Antigravity-MCP` Bridge (`src/integrations/discord_bridge.rs`)**:
   - Optional Connect-RPC compatibility (`ListConversations`, `CreateConversation`), 60s `/api/v1/ls-heartbeat`, native `long-work-ping` to `/api/v1/notify`, automatic `claim_task`/`complete_task` scoped strictly to `[Discord Session Context]` prompts, and port `3141` collision guard.
 - **Hybrid Automatic + Danger Guard & Localhost Security**:
   - Default **Full Auto + Danger Guard** (with live UI / CLI switches for **Safe Auto**, **Turbo**, and **Dangerous**): pauses with interactive **Approve & Run / Deny** cards whenever Gemini sets `"dangerous": true` / `[DANGEROUS]` or local safety rules catch destructive commands, sensitive files, shell-wrapper escapes, workspace escapes, or protected self-repo edits.
-  - Local server enforces per-launch 256-bit random session token (`HttpOnly; SameSite=Strict` cookie + Bearer auth) plus strict `Host` and `Origin` header validation to block CSRF, DNS rebinding, and Cross-Site WebSocket Hijacking.
+  - Local server enforces per-launch 256-bit random session token (`HttpOnly; SameSite=Strict` cookie + `Authorization: Bearer` / `sessionStorage` `#token=` fallback for `--app` windows + `/ws?token=` auth) plus strict `Host` and `Origin` header validation to block CSRF, DNS rebinding, and Cross-Site WebSocket Hijacking.
 
 ## Quick Start
 
@@ -92,4 +93,4 @@ DOM selectors live in [`selectors.json`](selectors.json) (and can also be overri
 cargo test --all-targets
 ```
 
-Includes 23 tests across `src/*`, `tests/unit_tests.rs`, and `tests/mock_gemini_e2e.rs` covering workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, live Gemini Usage Limits parsing, Google account identity caching, parallel batching prompts, tool parsing & safety hardening, `@file` auto-attach & FTS5 search, Discord-Antigravity-MCP Connect-RPC callbacks, Firefox WebDriver BiDi mock sessions, localhost server security, and a full headless-Chrome CDP end-to-end agent loop.
+Includes 25 tests across `src/*`, `tests/unit_tests.rs`, and `tests/mock_gemini_e2e.rs` covering workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, live Gemini Usage Limits parsing, Google account identity caching, parallel batching prompts, secondary-tab `invoke_subagent` protocol, tool parsing & safety hardening, `@file` auto-attach & FTS5 session/knowledge search, Discord-Antigravity-MCP Connect-RPC callbacks, Firefox WebDriver BiDi mock sessions, localhost server security, and a full headless-Chrome CDP end-to-end agent loop. See [`docs/v0.4-plan.md`](docs/v0.4-plan.md) for the full v0.4 roadmap.

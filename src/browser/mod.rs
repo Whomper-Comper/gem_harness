@@ -1534,6 +1534,8 @@ pub fn launch_app_window(chrome_path: &Path, ui_url: &str, data_dir: &Path) -> R
         ))
         .arg("--window-size=1440,920")
         .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-session-crashed-bubble")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

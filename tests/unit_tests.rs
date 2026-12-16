@@ -1074,3 +1074,28 @@ fn v04_step1_and_step2_subagent_protocol_works() {
         .requires_approval()
     );
 }
+
+#[test]
+fn v04_step5_knowledge_base_fts5_works() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(&tmp.path().join("kb.db")).unwrap();
+    let item = store
+        .upsert_knowledge_item(
+            None,
+            "PowerShell Chaining",
+            "procedure",
+            "Use semicolon and $LASTEXITCODE instead of && in Windows PowerShell 5.1",
+            "windows,powershell",
+            true,
+        )
+        .unwrap();
+    assert!(item.pinned);
+    assert_eq!(item.kind, "procedure");
+
+    let hits = store.search_knowledge_items("PowerShell", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, item.id);
+
+    assert!(store.delete_knowledge_item(&item.id).unwrap());
+    assert!(store.list_knowledge_items(10).unwrap().is_empty());
+}

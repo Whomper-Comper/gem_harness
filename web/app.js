@@ -172,15 +172,61 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
   }
 }
 
+const SESSION_TOKEN_KEY = "gh_launch_token";
+
+function getSessionToken() {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function setSessionToken(token) {
+  try {
+    if (token) sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    else sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {}
+}
+
+function extractLaunchTokenFromUrl() {
+  try {
+    const hash = String(location.hash || "");
+    if (hash.startsWith("#")) {
+      const hp = new URLSearchParams(hash.slice(1));
+      const hTok = (hp.get("token") || "").trim();
+      if (hTok) {
+        history.replaceState(null, "", location.pathname);
+        return hTok;
+      }
+    }
+    const sp = new URLSearchParams(location.search || "");
+    const qTok = (sp.get("token") || "").trim();
+    if (qTok) {
+      history.replaceState(null, "", location.pathname);
+      return qTok;
+    }
+  } catch {}
+  return "";
+}
+
+function getAuthHeaders() {
+  const tok = getSessionToken();
+  return tok ? { Authorization: `Bearer ${tok}` } : {};
+}
+
 async function api(path, options = {}) {
+  const authHeaders = getAuthHeaders();
+  const headers = options.body instanceof FormData
+    ? authHeaders
+    : { "Content-Type": "application/json", ...authHeaders, ...(options.headers || {}) };
   const res = await fetch(path, {
     credentials: "same-origin",
-    headers: options.body instanceof FormData
-      ? undefined
-      : { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   if (res.status === 401) {
+    setSessionToken("");
     openAuthDialog();
     throw new Error("Authentication required");
   }
@@ -1171,7 +1217,11 @@ function buildArtifactEl(art) {
       }
       prevBtn.textContent = "Loading...";
       try {
-        const res = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+        const res = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`, {
+          credentials: "same-origin",
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
         previewWrap.replaceChildren();
         const bar = document.createElement("div");
@@ -1627,7 +1677,9 @@ function connectWebSocket() {
     try { state.ws.close(); } catch {}
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const tok = getSessionToken();
+  const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  const ws = new WebSocket(`${proto}//${location.host}/ws${qs}`);
   state.ws = ws;
   ws.addEventListener("message", (msg) => {
     try {
@@ -2268,7 +2320,10 @@ async function tryHandleSlashCommand(rawPrompt) {
     }
     case "/handoff": {
       if (!state.activeSessionId) return true;
-      const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/export?format=md`, { credentials: "same-origin" });
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/export?format=md`, {
+        credentials: "same-origin",
+        headers: getAuthHeaders(),
+      });
       if (res.ok) {
         const md = await res.text();
         await navigator.clipboard?.writeText(md).catch(() => {});
@@ -2297,18 +2352,20 @@ els.authDialog.addEventListener("cancel", (e) => {
 els.authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.authError.textContent = "";
+  const token = els.authTokenInput.value.trim();
   try {
     await fetch("/api/auth/login", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: els.authTokenInput.value.trim() }),
+      body: JSON.stringify({ token }),
     }).then(async (r) => {
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
         throw new Error(d.error || "Invalid token");
       }
     });
+    setSessionToken(token);
     els.authDialog.close();
     await loadFullState();
     connectWebSocket();
@@ -2884,8 +2941,16 @@ els.composerForm.addEventListener("submit", async (e) => {
 // Boot
 (async function init() {
   try {
-    const auth = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
+    const urlToken = extractLaunchTokenFromUrl();
+    if (urlToken) {
+      setSessionToken(urlToken);
+    }
+    const auth = await fetch("/api/auth/status", {
+      credentials: "same-origin",
+      headers: getAuthHeaders(),
+    }).then((r) => r.json());
     if (!auth.authenticated) {
+      setSessionToken("");
       openAuthDialog();
       return;
     }
@@ -2893,6 +2958,10 @@ els.composerForm.addEventListener("submit", async (e) => {
     connectWebSocket();
   } catch (err) {
     console.error("Init error:", err);
-    openAuthDialog();
+    if (String((err && err.message) || "").includes("Authentication required")) {
+      openAuthDialog();
+    } else {
+      showToast(`Failed to load harness state: ${(err && err.message) || err}`, "error");
+    }
   }
 })();

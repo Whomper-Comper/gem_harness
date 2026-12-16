@@ -1,5 +1,5 @@
 pub mod db;
 pub use db::{
-    ArtifactRecord, CooldownRecord, MessageRecord, SessionRecord, SnapshotRecord, Store,
-    ToolExecutionRecord, WorkspaceRecord,
+    ArtifactRecord, CooldownRecord, KnowledgeItemRecord, MessageRecord, SessionRecord,
+    SnapshotRecord, Store, ToolExecutionRecord, WorkspaceRecord,
 };
