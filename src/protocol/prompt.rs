@@ -1,5 +1,6 @@
 use crate::config::{SafetyMode, default_data_dir, normalize_display_path};
 use crate::instructions::load_instructions;
+use crate::store::KnowledgeItemRecord;
 use crate::workspace::{
     build_workspace_tree, detect_project_stack, git_summary, is_inside_harness_repo,
 };
@@ -26,6 +27,7 @@ pub struct PromptContext<'a> {
     pub model_name: Option<&'a str>,
     pub allow_self_edit: bool,
     pub max_instruction_chars: usize,
+    pub knowledge_items: &'a [KnowledgeItemRecord],
 }
 
 pub fn build_bootstrap_prompt(workspace_root: &Path, user_prompt: &str) -> String {
@@ -38,6 +40,7 @@ pub fn build_bootstrap_prompt(workspace_root: &Path, user_prompt: &str) -> Strin
         model_name: None,
         allow_self_edit: false,
         max_instruction_chars: 24_000,
+        knowledge_items: &[],
     };
     build_bootstrap_prompt_rich(&ctx, user_prompt)
 }
@@ -120,6 +123,33 @@ pub fn build_bootstrap_prompt_rich(ctx: &PromptContext<'_>, user_prompt: &str) -
         )
     };
 
+    let knowledge_block = if ctx.knowledge_items.is_empty() {
+        String::new()
+    } else {
+        let mut buf = String::from("\n<knowledge_base>\n");
+        let mut budget = 6_000usize;
+        for item in ctx.knowledge_items {
+            let entry = format!(
+                "### {} [{}]{}\n{}\n\n",
+                item.title,
+                item.kind,
+                if item.tags.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" (tags: {})", item.tags.trim())
+                },
+                item.content.trim()
+            );
+            if entry.len() > budget && buf.len() > 20 {
+                break;
+            }
+            budget = budget.saturating_sub(entry.len());
+            buf.push_str(&entry);
+        }
+        buf.push_str("</knowledge_base>\n");
+        buf
+    };
+
     format!(
         r#"<harness_environment>
 You are operating inside the Antigravity Gemini Harness on the user's local machine.
@@ -173,7 +203,7 @@ Important rules:
 <reasoning_directive>
 {reasoning_directive}
 </reasoning_directive>
-{instructions_block}
+{instructions_block}{knowledge_block}
 ---
 User Request:
 {user_prompt}"#

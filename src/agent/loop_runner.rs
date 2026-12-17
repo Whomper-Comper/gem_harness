@@ -1872,6 +1872,13 @@ impl AgentOrchestrator {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.default_reasoning);
+        let mut knowledge_items = self
+            .store
+            .search_knowledge_items(prompt, 5)
+            .unwrap_or_default();
+        if knowledge_items.is_empty() {
+            knowledge_items = self.store.list_knowledge_items(5).unwrap_or_default();
+        }
         let ctx = PromptContext {
             workspace_root,
             data_dir: &self.data_dir,
@@ -1880,6 +1887,7 @@ impl AgentOrchestrator {
             model_name: active_model_opt,
             allow_self_edit,
             max_instruction_chars: self.max_instruction_chars,
+            knowledge_items: &knowledge_items,
         };
         build_bootstrap_prompt_rich(&ctx, prompt)
     }

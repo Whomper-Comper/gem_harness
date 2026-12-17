@@ -9,6 +9,7 @@ const state = {
   toolExecutions: new Map(),
   snapshots: [],
   artifacts: [],
+  knowledgeItems: [],
   pendingApprovals: new Map(),
   pendingQuestions: new Map(),
   queuedMessages: [],
@@ -118,6 +119,7 @@ const els = {
   diffsContainer: document.getElementById("diffs-container"),
   agentsContainer: document.getElementById("agents-container"),
   artifactsContainer: document.getElementById("artifacts-container"),
+  knowledgeContainer: document.getElementById("knowledge-container"),
   terminalOutput: document.getElementById("terminal-output"),
   clearTerminalBtn: document.getElementById("clear-terminal-btn"),
   protocolContainer: document.getElementById("protocol-container"),
@@ -1370,6 +1372,7 @@ function renderInspector() {
       { label: "Review Changes", count: state.snapshots.length, tab: "diffs" },
       { label: "Subagents", count: subagentRuns.length, tab: "agents" },
       { label: "Artifacts", count: artifacts.length, tab: "artifacts" },
+      { label: "Knowledge", count: (state.knowledgeItems || []).length, tab: "knowledge" },
       { label: "Terminal", count: els.terminalOutput?.textContent ? "Live" : "Idle", tab: "terminal" },
     ];
     for (const t of tiles) {
@@ -1467,9 +1470,148 @@ function selectInspectorTab(tabName) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   }
-  for (const name of ["overview", "diffs", "agents", "artifacts", "terminal", "protocol"]) {
+  for (const name of ["overview", "diffs", "agents", "artifacts", "knowledge", "terminal", "protocol"]) {
     const panel = document.getElementById(`tab-${name}`);
     if (panel) panel.classList.toggle("hidden", tabName !== name);
+  }
+  if (tabName === "knowledge") {
+    loadKnowledgeItems();
+  }
+}
+
+async function loadKnowledgeItems(query = "") {
+  try {
+    const q = query ? `?q=${encodeURIComponent(query)}` : "";
+    const resp = await api(`/api/knowledge${q}`);
+    state.knowledgeItems = (resp && resp.items) || [];
+    renderKnowledgeTab(query);
+  } catch (err) {
+    showToast(`Failed to load knowledge: ${err.message}`, "error");
+  }
+}
+
+function renderKnowledgeTab(currentQuery = "") {
+  if (!els.knowledgeContainer) return;
+  els.knowledgeContainer.replaceChildren();
+
+  const controls = document.createElement("div");
+  controls.className = "proto-card";
+  controls.innerHTML = `
+    <div class="inline-field-row">
+      <input type="text" id="knowledge-search-input" class="text-input" placeholder="Search knowledge (FTS5)..." value="${escapeHtml(currentQuery)}">
+      <button type="button" id="knowledge-search-btn" class="flat-btn flat-btn-xs">Search</button>
+    </div>
+    <details style="margin-top:8px;">
+      <summary class="muted" style="cursor:pointer;font-size:12px;">+ Add Knowledge Item</summary>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+        <input type="text" id="knowledge-title-input" class="text-input" placeholder="Title (e.g. Build workflow, Architecture note)">
+        <div class="inline-field-row">
+          <select id="knowledge-kind-select" class="toolbar-select">
+            <option value="explicit">Explicit Knowledge</option>
+            <option value="procedure">Abstract Procedure</option>
+          </select>
+          <input type="text" id="knowledge-tags-input" class="text-input" placeholder="tags (comma-separated)">
+          <label class="check-inline"><input type="checkbox" id="knowledge-pinned-check" class="native-check"> <span>Pin</span></label>
+        </div>
+        <textarea id="knowledge-content-input" class="text-input mono" rows="4" placeholder="Reusable notes, conventions, or verified steps..."></textarea>
+        <button type="button" id="knowledge-save-btn" class="flat-btn flat-btn-primary flat-btn-xs">Save Item</button>
+      </div>
+    </details>
+  `;
+  els.knowledgeContainer.appendChild(controls);
+
+  const searchInput = controls.querySelector("#knowledge-search-input");
+  const searchBtn = controls.querySelector("#knowledge-search-btn");
+  const doSearch = () => loadKnowledgeItems(searchInput.value.trim());
+  searchBtn.addEventListener("click", doSearch);
+  searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSearch(); } });
+
+  const saveBtn = controls.querySelector("#knowledge-save-btn");
+  saveBtn.addEventListener("click", async () => {
+    const title = controls.querySelector("#knowledge-title-input").value.trim();
+    const kind = controls.querySelector("#knowledge-kind-select").value;
+    const tags = controls.querySelector("#knowledge-tags-input").value.trim();
+    const pinned = controls.querySelector("#knowledge-pinned-check").checked;
+    const content = controls.querySelector("#knowledge-content-input").value.trim();
+    if (!title || !content) {
+      showToast("Title and content are required.", "error");
+      return;
+    }
+    try {
+      await api("/api/knowledge", {
+        method: "POST",
+        body: JSON.stringify({ title, kind, tags, pinned, content }),
+      });
+      await loadKnowledgeItems(searchInput.value.trim());
+      showToast("Knowledge item saved.", "info");
+    } catch (err) {
+      showToast(`Save failed: ${err.message}`, "error");
+    }
+  });
+
+  const items = state.knowledgeItems || [];
+  if (items.length === 0) {
+    const hint = document.createElement("div");
+    hint.className = "empty-hint muted";
+    hint.textContent = currentQuery ? "No matching knowledge items." : "No knowledge items saved yet.";
+    els.knowledgeContainer.appendChild(hint);
+    return;
+  }
+
+  for (const item of items) {
+    const card = document.createElement("div");
+    card.className = "proto-card";
+    const head = document.createElement("div");
+    head.className = "proto-card-header mono";
+    const title = document.createElement("strong");
+    title.textContent = `${item.pinned ? "[Pinned] " : ""}${item.title}`;
+    const actions = document.createElement("div");
+    actions.style.display = "flex";
+    actions.style.gap = "6px";
+
+    const pinBtn = document.createElement("button");
+    pinBtn.type = "button";
+    pinBtn.className = "flat-btn flat-btn-xs";
+    pinBtn.textContent = item.pinned ? "Unpin" : "Pin";
+    pinBtn.addEventListener("click", async () => {
+      try {
+        await api("/api/knowledge", {
+          method: "POST",
+          body: JSON.stringify({ ...item, pinned: !item.pinned }),
+        });
+        await loadKnowledgeItems(searchInput.value.trim());
+      } catch (err) {
+        showToast(`Update failed: ${err.message}`, "error");
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "flat-btn flat-btn-xs";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      try {
+        await api(`/api/knowledge/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        await loadKnowledgeItems(searchInput.value.trim());
+      } catch (err) {
+        showToast(`Delete failed: ${err.message}`, "error");
+      }
+    });
+
+    actions.append(pinBtn, delBtn);
+    head.append(title, actions);
+
+    const meta = document.createElement("div");
+    meta.className = "muted mono";
+    meta.style.fontSize = "11px";
+    meta.textContent = `${item.kind}${item.tags ? ` · ${item.tags}` : ""}`;
+
+    const pre = document.createElement("pre");
+    pre.className = "tool-pre scroller";
+    pre.textContent = item.content;
+
+    card.append(head, meta, pre);
+    els.knowledgeContainer.appendChild(card);
   }
 }
 

@@ -210,6 +210,11 @@ async fn mock_gemini_e2e_full_agent_loop_with_headless_chrome() {
 
     let snap = browser.start(true, Some(mock_url)).await.unwrap();
     assert!(snap.headless);
+    let ready_tab = browser
+        .wait_for_ready_tab(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(ready_tab.is_some_and(|t| t.ready));
 
     // Verify model listing & switching in headless Chrome via CDP
     let models_before = browser.list_models().await.unwrap();
@@ -487,7 +492,7 @@ async fn web_ui_boots_and_syncs_live_ws_events() {
             .eval_js(
                 r#"Boolean(
                     document.querySelectorAll('#sessions-list .session-item').length === 1 &&
-                    document.querySelectorAll('#overview-container .overview-tile').length === 4 &&
+                    document.querySelectorAll('#overview-container .overview-tile').length === 5 &&
                     document.querySelectorAll('.toast-error').length === 0 &&
                     !document.getElementById('auth-dialog')?.open
                 )"#,

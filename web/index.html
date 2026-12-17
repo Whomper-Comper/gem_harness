@@ -303,6 +303,7 @@
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="diffs">Changes</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="agents">Agents</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="artifacts">Artifacts</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="knowledge">Knowledge</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="terminal">Terminal</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="protocol">Protocol</button>
           </div>
@@ -332,6 +333,12 @@
           <section id="tab-artifacts" class="tab-panel hidden">
             <div id="artifacts-container" class="inspector-list">
               <div class="empty-hint">No artifacts delivered in this conversation yet.</div>
+            </div>
+          </section>
+
+          <section id="tab-knowledge" class="tab-panel hidden">
+            <div id="knowledge-container" class="inspector-list">
+              <div class="empty-hint">No knowledge items saved yet.</div>
             </div>
           </section>
 
