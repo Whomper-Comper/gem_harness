@@ -1,5 +1,5 @@
 (() => {
-  const BRIDGE_VERSION = 5;
+  const BRIDGE_VERSION = 6;
   if (window.__geminiHarnessBridge && window.__geminiHarnessBridge.__version === BRIDGE_VERSION) {
     return true;
   }
@@ -513,9 +513,11 @@
       const loginEl = firstMatch(S.login_indicators, document, true);
       const stopEl = firstMatch(S.stop_button, document, true);
       const responses = queryAllFirst(S.model_response, document);
-      const userQueries = document.querySelectorAll(
-        "user-query, .user-query-container, [data-test-id='user-query']"
-      );
+      const userQuerySels =
+        Array.isArray(S.user_query) && S.user_query.length > 0
+          ? S.user_query
+          : ["user-query", ".user-query-container", "[data-test-id='user-query']"];
+      const userQueries = queryAllFirst(userQuerySels, document);
 
       let needsLogin =
         host.includes("accounts.google.com") ||
@@ -673,21 +675,42 @@
     },
 
     async clickSend() {
-      const deadline = Date.now() + 900;
-      while (Date.now() < deadline) {
-        const btn = firstMatch(S.send_button, document, true);
-        if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
-          btn.scrollIntoView({ block: "nearest" });
-          btn.click();
-          return { clickedButton: true, usedFallback: false };
+      const uploadActive = () => Boolean(firstMatch(S.upload_pending_indicator, document, true));
+      const maxWaitMs = uploadActive() ? 5000 : 2500;
+      const deadline = Date.now() + maxWaitMs;
+      const findEnabledSend = () => {
+        const primary = firstMatch(S.send_button, document, true);
+        if (primary && !primary.disabled && primary.getAttribute("aria-disabled") !== "true") {
+          return primary;
         }
-        await new Promise((r) => setTimeout(r, 50));
+        const composer = firstMatch(S.composer, document, true);
+        const scope = composer
+          ? composer.closest("form, .input-area-container, .input-area, .composer-container") || document
+          : document;
+        const candidates = Array.from(scope.querySelectorAll("button")).filter(isVisible);
+        for (const b of candidates) {
+          if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+          const meta = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""} ${b.getAttribute("data-test-id") || ""} ${b.className || ""}`;
+          if (/\b(send|enviar|submit)\b/i.test(meta)) return b;
+        }
+        return null;
+      };
+      while (Date.now() < deadline) {
+        if (!uploadActive()) {
+          const btn = findEnabledSend();
+          if (btn) {
+            btn.scrollIntoView({ block: "nearest" });
+            btn.click();
+            return { clickedButton: true, usedFallback: false };
+          }
+        }
+        await new Promise((r) => setTimeout(r, 60));
       }
       const composer = firstMatch(S.composer, document, true);
       if (composer) {
         composer.focus();
         composer.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true })
+          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true })
         );
         return { clickedButton: false, usedFallback: true };
       }
@@ -791,6 +814,102 @@
         lastDomMutationAt,
         domHtmlLength,
         responseCount: count,
+      };
+    },
+
+    readConversationTranscript() {
+      const userQuerySels =
+        Array.isArray(S.user_query) && S.user_query.length > 0
+          ? S.user_query
+          : ["user-query", ".user-query-container", "[data-test-id='user-query']"];
+      const modelRespSels =
+        Array.isArray(S.model_response) && S.model_response.length > 0
+          ? S.model_response
+          : ["model-response", "[data-test-id='model-response']", ".response-container"];
+      const stopEl = firstMatch(S.stop_button, document, true);
+
+      const tagged = [];
+      const collect = (sels, role) => {
+        const seen = new Set();
+        const nodes = queryAllFirst(sels, document);
+        for (const el of nodes) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          tagged.push({ el, role });
+        }
+      };
+      collect(userQuerySels, "user");
+      collect(modelRespSels, "assistant");
+
+      // Keep outermost nodes only and sort in exact DOM document order
+      const allEls = tagged.map((t) => t.el);
+      const topLevel = tagged.filter(({ el }) => {
+        let p = el.parentElement;
+        while (p) {
+          if (allEls.includes(p)) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
+      topLevel.sort((a, b) => {
+        if (a.el === b.el) return 0;
+        const pos = a.el.compareDocumentPosition(b.el);
+        return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+      });
+
+      const extractUserText = (el) => {
+        const target =
+          el.querySelector(".query-text, [data-test-id='query-text'], .user-query-text") || el;
+        const clone = target.cloneNode(true);
+        try {
+          clone
+            .querySelectorAll("button, mat-icon, svg, [aria-hidden='true'], .cdk-visually-hidden, .sr-only, .screen-reader-only")
+            .forEach((n) => n.remove());
+        } catch (_) {}
+        let txt = nodeToMarkdown(clone)
+          .replace(/\r\n/g, "\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+        txt = txt.replace(/^(?:You said|Você disse|Voce disse)\s*\n+/i, "").trim();
+        return txt;
+      };
+
+      const turns = [];
+      for (let i = 0; i < topLevel.length; i++) {
+        const { el, role } = topLevel[i];
+        const isLast = i === topLevel.length - 1;
+        if (role === "user") {
+          const text = extractUserText(el);
+          if (!text) continue;
+          turns.push({
+            index: turns.length,
+            role: "user",
+            text,
+            thoughts: "",
+            hasActionBar: true,
+            isGenerating: false,
+          });
+        } else {
+          const extracted = extractResponseElement(el);
+          const text = (extracted.text || "").trim();
+          const thoughts = (extracted.thoughts || "").trim();
+          const transient = detectTransientStatus(el);
+          if (!text && !thoughts) continue;
+          turns.push({
+            index: turns.length,
+            role: "assistant",
+            text,
+            thoughts,
+            hasActionBar: extracted.hasActionBar,
+            isGenerating: isLast && (Boolean(stopEl) || transient),
+          });
+        }
+      }
+
+      return {
+        url: window.location.href || "",
+        isStreaming: Boolean(stopEl),
+        turns,
       };
     },
 

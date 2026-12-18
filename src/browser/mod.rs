@@ -1,7 +1,5 @@
 pub mod backend;
-pub mod cdp;
-pub mod cdp_backend;
-pub mod firefox_bidi;
+pub mod firefox_ext;
 pub mod selectors;
 
 use crate::config::{BrowserEngine, FirefoxContainerMode, strip_verbatim_prefix};
@@ -9,16 +7,14 @@ use crate::process_tree::{
     ProcessJob, kill_process_tree, wait_pid_exit_async, wait_until_file_unlocked,
 };
 use anyhow::{Context, Result, anyhow};
-use backend::{BrowserBackend, eval_js};
-use cdp::{CdpClient, CdpTargetInfo, list_cdp_targets};
-use cdp_backend::CdpBackend;
-use firefox_bidi::{
-    bootstrap_firefox_profile, build_firefox_launch_args, connect_firefox_bidi_with_retry,
+use backend::{BrowserBackend, call_bridge_typed};
+use firefox_ext::{
+    FirefoxExtBackend, FirefoxExtHub, bootstrap_firefox_profile, build_firefox_launch_args,
 };
 use selectors::SelectorsConfig;
 use serde::{Deserialize, Serialize};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use serde_json::json;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,8 +81,6 @@ pub fn is_bare_gemini_app_url(url: &str) -> bool {
     segs.last().copied() == Some("app")
 }
 
-const BRIDGE_JS: &str = include_str!("bridge.js");
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]
 pub enum BrowserStatus {
@@ -133,7 +127,7 @@ fn default_account_name() -> String {
 }
 
 fn default_engine_name() -> String {
-    "chrome".to_string()
+    "firefox".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,11 +259,14 @@ struct BrowserInner {
     child: Option<Child>,
     job: Option<ProcessJob>,
     backend: Option<Box<dyn BrowserBackend>>,
+    bridge_port: u16,
+    bridge_token: String,
 }
 
 #[derive(Clone)]
 pub struct BrowserManager {
     inner: Arc<Mutex<BrowserInner>>,
+    ext_hub: FirefoxExtHub,
 }
 
 impl BrowserManager {
@@ -282,7 +279,7 @@ impl BrowserManager {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(BrowserInner {
-                engine: BrowserEngine::Chrome,
+                engine: BrowserEngine::Firefox,
                 firefox_container_mode: FirefoxContainerMode::PersistentContainer,
                 chrome_path,
                 profile_dir,
@@ -300,8 +297,21 @@ impl BrowserManager {
                 child: None,
                 job: None,
                 backend: None,
+                bridge_port: 3141,
+                bridge_token: String::new(),
             })),
+            ext_hub: FirefoxExtHub::new(),
         }
+    }
+
+    pub fn ext_hub(&self) -> FirefoxExtHub {
+        self.ext_hub.clone()
+    }
+
+    pub async fn set_bridge_endpoint(&self, port: u16, token: String) {
+        let mut g = self.inner.lock().await;
+        g.bridge_port = port;
+        g.bridge_token = token;
     }
 
     pub fn with_engine(
@@ -390,122 +400,85 @@ impl BrowserManager {
 
         std::fs::create_dir_all(&g.profile_dir)?;
 
-        // Wait briefly for Windows profile lock release after any prior close
-        wait_until_file_unlocked(&g.profile_dir.join("SingletonLock"), Duration::from_secs(4))
-            .await;
-        wait_until_file_unlocked(&g.profile_dir.join("lockfile"), Duration::from_secs(4)).await;
+        // Wait briefly for Windows Firefox profile lock release after any prior close
+        wait_until_file_unlocked(&g.profile_dir.join("parent.lock"), Duration::from_secs(4)).await;
 
-        let port = pick_free_port()?;
-        if g.engine == BrowserEngine::Firefox {
-            bootstrap_firefox_profile(&g.profile_dir, &g.account_name, g.firefox_container_mode)?;
-            let args = build_firefox_launch_args(&g.profile_dir, port, headless, &url);
-            let mut cmd = Command::new(&g.chrome_path);
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let child = cmd.spawn().with_context(|| {
-                format!("Failed to spawn Firefox at {}", g.chrome_path.display())
-            })?;
-            let pid = child.id();
-            let job = ProcessJob::new().ok();
-            if let Some(j) = &job {
-                let _ = j.assign_pid(pid);
-            }
-            g.child = Some(child);
-            g.job = job;
-            g.debug_port = Some(port);
+        bootstrap_firefox_profile(
+            &g.profile_dir,
+            &g.account_name,
+            g.firefox_container_mode,
+            g.bridge_port,
+            &g.bridge_token,
+        )?;
+        let args = build_firefox_launch_args(&g.profile_dir, headless, &url);
+        let mut cmd = Command::new(&g.chrome_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn Firefox at {}", g.chrome_path.display()))?;
+        let pid = child.id();
+        let job = ProcessJob::new().ok();
+        if let Some(j) = &job {
+            let _ = j.assign_pid(pid);
+        }
+        g.child = Some(child);
+        g.job = job;
+        g.debug_port = None;
 
-            let bidi = match connect_firefox_bidi_with_retry(
-                port,
-                g.firefox_container_mode,
-                Some(&url),
-                Duration::from_secs(20),
-            )
-            .await
-            {
-                Ok(client) => client,
-                Err(e) => {
-                    g.status = BrowserStatus::Error(format!("Firefox BiDi attach failed: {e}"));
-                    Self::stop_inner(&mut g).await;
-                    return Err(e);
-                }
-            };
-            g.attached_target_id = Some(bidi.context_id().to_string());
-            g.backend = Some(Box::new(bidi));
-        } else {
-            let profile_str = strip_verbatim_prefix(g.profile_dir.clone())
-                .to_string_lossy()
-                .into_owned();
-
-            // Spawn Chrome directly WITHOUT `--enable-automation` so Google Sign-In works cleanly.
-            let mut cmd = Command::new(&g.chrome_path);
-            cmd.arg(format!("--remote-debugging-port={port}"))
-                .arg(format!("--user-data-dir={profile_str}"))
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-background-timer-throttling")
-                .arg("--disable-renderer-backgrounding")
-                .arg("--disable-backgrounding-occluded-windows")
-                .arg("--window-size=1280,900")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-
-            if headless {
-                cmd.arg("--headless=new");
-            }
-            cmd.arg(&url);
-
-            let child = cmd.spawn().with_context(|| {
-                format!("Failed to spawn Chrome at {}", g.chrome_path.display())
-            })?;
-
-            let pid = child.id();
-            let job = ProcessJob::new().ok();
-            if let Some(j) = &job {
-                let _ = j.assign_pid(pid);
-            }
-
-            g.child = Some(child);
-            g.job = job;
-            g.debug_port = Some(port);
-
-            // Poll /json/list until page target WebSocket URL appears
-            let target = wait_for_page_target(port, Duration::from_secs(15)).await;
-            let target = match target {
-                Ok(t) => t,
-                Err(e) => {
-                    g.status = BrowserStatus::Error(format!("CDP attach failed: {e}"));
-                    Self::stop_inner(&mut g).await;
-                    return Err(e);
-                }
-            };
-            let ws_url = target
-                .ws_url
-                .clone()
-                .ok_or_else(|| anyhow!("CDP target missing webSocketDebuggerUrl"))?;
-
-            let cdp = match CdpClient::connect(&ws_url).await {
-                Ok(c) => c,
-                Err(e) => {
-                    g.status = BrowserStatus::Error(format!("CDP WebSocket failed: {e}"));
-                    Self::stop_inner(&mut g).await;
-                    return Err(e);
-                }
-            };
-
-            cdp.enable_domains().await?;
-            g.attached_target_id = Some(target.id);
-            g.backend = Some(Box::new(CdpBackend::new(cdp)));
+        let hub = self.ext_hub.clone();
+        drop(g);
+        let _ = hub.wait_for_connection(Duration::from_secs(12)).await;
+        if hub.is_connected().await {
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
 
-        // Give initial document a brief moment to boot before inspecting
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let _ = Self::ensure_bridge_inner(&g).await;
-        let _ = Self::refresh_health_inner(&mut g).await;
+        let mut g = self.inner.lock().await;
+        if hub.is_connected().await {
+            g.attached_target_id = Some("firefox-ext-primary".to_string());
+            g.backend = Some(Box::new(FirefoxExtBackend::new(hub, None)));
+            let _ = Self::ensure_bridge_inner(&g).await;
+            let _ = Self::refresh_health_inner(&mut g, &self.ext_hub).await;
+        } else if let Some(child) = g.child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            g.child = None;
+            g.job = None;
+            g.status =
+                BrowserStatus::Error("Firefox exited before extension connected.".to_string());
+        } else {
+            g.status = BrowserStatus::Starting;
+        }
 
         Ok(Self::make_snapshot(&g))
+    }
+
+    pub async fn on_extension_connected(&self) -> BrowserSnapshot {
+        let mut g = self.inner.lock().await;
+        if Self::force_reattach_backend_inner(&mut g, &self.ext_hub)
+            .await
+            .is_ok()
+        {
+            let _ = Self::ensure_bridge_inner(&g).await;
+            let _ = Self::refresh_health_inner(&mut g, &self.ext_hub).await;
+        }
+        Self::make_snapshot(&g)
+    }
+
+    pub async fn on_extension_disconnected(&self) -> BrowserSnapshot {
+        let mut g = self.inner.lock().await;
+        if !self.ext_hub.is_connected().await {
+            g.backend = None;
+            g.attached_target_id = None;
+            g.status = if g.child.is_some() {
+                BrowserStatus::Starting
+            } else {
+                BrowserStatus::Stopped
+            };
+        }
+        Self::make_snapshot(&g)
     }
 
     pub async fn stop(&self) -> BrowserSnapshot {
@@ -542,8 +515,9 @@ impl BrowserManager {
     pub async fn set_headless(&self, headless: bool) -> Result<BrowserSnapshot> {
         let saved_url = {
             let mut g = self.inner.lock().await;
+            let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
             if g.backend.is_some() {
-                let _ = Self::refresh_health_inner(&mut g).await;
+                let _ = Self::refresh_health_inner(&mut g, &self.ext_hub).await;
             }
             if g.current_url.starts_with("http://") || g.current_url.starts_with("https://") {
                 Some(g.current_url.clone())
@@ -556,7 +530,7 @@ impl BrowserManager {
 
     pub async fn navigate(&self, url: &str) -> Result<BrowserSnapshot> {
         let mut g = self.inner.lock().await;
-        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() {
             let headless = g.headless;
             drop(g);
@@ -566,7 +540,9 @@ impl BrowserManager {
             && let Err(e) = backend.navigate(url).await
         {
             if is_cdp_closed_err(&e)
-                && Self::force_reattach_backend_inner(&mut g).await.is_ok()
+                && Self::force_reattach_backend_inner(&mut g, &self.ext_hub)
+                    .await
+                    .is_ok()
                 && let Some(new_backend) = g.backend.as_deref()
             {
                 new_backend.navigate(url).await?;
@@ -577,7 +553,7 @@ impl BrowserManager {
         g.current_url = url.to_string();
         tokio::time::sleep(Duration::from_millis(700)).await;
         let _ = Self::ensure_bridge_inner(&g).await;
-        let _ = Self::refresh_health_inner(&mut g).await;
+        let _ = Self::refresh_health_inner(&mut g, &self.ext_hub).await;
         Ok(Self::make_snapshot(&g))
     }
 
@@ -591,17 +567,30 @@ impl BrowserManager {
 
     pub async fn inspect_health(&self) -> Result<BrowserSnapshot> {
         let mut g = self.inner.lock().await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() && g.debug_port.is_none() {
+            if let Some(child) = g.child.as_mut()
+                && let Ok(Some(_exit)) = child.try_wait()
+            {
+                g.child = None;
+                g.job = None;
+                g.attached_target_id = None;
+                g.status = BrowserStatus::Error(
+                    "Browser process exited. Toggle Show Browser or Re-check to restart."
+                        .to_string(),
+                );
+            }
             return Ok(Self::make_snapshot(&g));
         }
-        Self::refresh_health_inner(&mut g).await?;
+        Self::refresh_health_inner(&mut g, &self.ext_hub).await?;
         Ok(Self::make_snapshot(&g))
     }
 
     pub async fn get_current_url(&self) -> Option<String> {
         let mut g = self.inner.lock().await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_some() {
-            let _ = Self::refresh_health_inner(&mut g).await;
+            let _ = Self::refresh_health_inner(&mut g, &self.ext_hub).await;
         }
         if g.current_url.is_empty() {
             None
@@ -619,15 +608,19 @@ impl BrowserManager {
         loop {
             let step = {
                 let mut g = self.inner.lock().await;
+                let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
                 if g.backend.is_none() && g.debug_port.is_none() {
                     return Ok(None);
                 }
-                let prep = match Self::reattach_backend_if_needed_inner(&mut g).await {
+                let prep = match Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await
+                {
                     Ok(()) => match Self::ensure_bridge_inner(&g).await {
                         Ok(()) => Ok(()),
                         Err(e)
                             if is_cdp_closed_err(&e)
-                                && Self::force_reattach_backend_inner(&mut g).await.is_ok() =>
+                                && Self::force_reattach_backend_inner(&mut g, &self.ext_hub)
+                                    .await
+                                    .is_ok() =>
                         {
                             Self::ensure_bridge_inner(&g).await
                         }
@@ -695,7 +688,7 @@ impl BrowserManager {
     /// Returns the number of `model-response` nodes present immediately before submission.
     pub async fn send_message(&self, text: &str, attachments: &[PathBuf]) -> Result<usize> {
         let mut g = self.inner.lock().await;
-        Self::reattach_backend_if_needed_inner(&mut g).await?;
+        Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await?;
         if g.backend.is_none() {
             return Err(anyhow!(
                 "Browser is not running. Start or toggle the browser first."
@@ -704,7 +697,7 @@ impl BrowserManager {
 
         if let Err(e) = Self::ensure_bridge_inner(&g).await {
             if is_cdp_closed_err(&e) {
-                Self::force_reattach_backend_inner(&mut g).await?;
+                Self::force_reattach_backend_inner(&mut g, &self.ext_hub).await?;
                 Self::ensure_bridge_inner(&g).await?;
             } else {
                 return Err(e);
@@ -741,11 +734,7 @@ impl BrowserManager {
             .ok_or_else(|| anyhow!("Browser backend not connected"))?;
 
         // 2. Focus & clear composer
-        let focused: bool = eval_js(
-            backend,
-            "window.__geminiHarnessBridge.focusAndClearComposer()",
-        )
-        .await?;
+        let focused: bool = call_bridge_typed(backend, "focusAndClearComposer", vec![]).await?;
         if !focused {
             return Err(anyhow!(
                 "Could not find Gemini prompt composer. Check selectors.json or verify login."
@@ -754,46 +743,38 @@ impl BrowserManager {
 
         // 3. Insert text atomically via pasteTextAtomic, falling back to driver insert_text
         if !text.is_empty() {
-            let json_text = serde_json::to_string(text)?;
-            let pasted: bool = eval_js(
-                backend,
-                &format!("window.__geminiHarnessBridge.pasteTextAtomic({json_text})"),
-            )
-            .await
-            .unwrap_or(false);
-            let len: usize = eval_js(backend, "window.__geminiHarnessBridge.composerTextLength()")
+            let pasted: bool = call_bridge_typed(backend, "pasteTextAtomic", vec![json!(text)])
+                .await
+                .unwrap_or(false);
+            let len: usize = call_bridge_typed(backend, "composerTextLength", vec![])
                 .await
                 .unwrap_or(0);
             if !pasted || len == 0 {
-                backend.insert_text(text).await?;
+                if let Err(e) = backend.insert_text(text).await {
+                    tracing::warn!(
+                        "driver insert_text failed ({e}); falling back to JS insertTextFallback"
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(80)).await;
-                let len_after: usize =
-                    eval_js(backend, "window.__geminiHarnessBridge.composerTextLength()")
-                        .await
-                        .unwrap_or(0);
+                let len_after: usize = call_bridge_typed(backend, "composerTextLength", vec![])
+                    .await
+                    .unwrap_or(0);
                 if len_after == 0 {
-                    let _: bool = eval_js(
-                        backend,
-                        &format!("window.__geminiHarnessBridge.insertTextFallback({json_text})"),
-                    )
-                    .await?;
+                    let _: bool =
+                        call_bridge_typed(backend, "insertTextFallback", vec![json!(text)]).await?;
                     tokio::time::sleep(Duration::from_millis(80)).await;
                 }
             }
         }
 
         // Notify reactive Angular/Quill listeners before clicking Send (critical in headless mode)
-        let _: bool = eval_js(
-            backend,
-            "window.__geminiHarnessBridge.notifyComposerInput()",
-        )
-        .await
-        .unwrap_or(false);
+        let _: bool = call_bridge_typed(backend, "notifyComposerInput", vec![])
+            .await
+            .unwrap_or(false);
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // 4. Click Send (and dispatch trusted Enter if button was not clicked)
-        let click_res: ClickSendResult =
-            eval_js(backend, "window.__geminiHarnessBridge.clickSend()").await?;
+        let click_res: ClickSendResult = call_bridge_typed(backend, "clickSend", vec![]).await?;
         if !click_res.clicked_button && !click_res.used_fallback {
             return Err(anyhow!("Could not click Send button in Gemini composer"));
         }
@@ -810,15 +791,10 @@ impl BrowserManager {
         .await;
         if !dispatched {
             // Retry 1: re-notify Angular/Quill, try clicking an enabled Send button again, then trusted Enter if needed
-            let _: Result<bool> = eval_js(
-                backend,
-                "window.__geminiHarnessBridge.notifyComposerInput()",
-            )
-            .await;
+            let _: Result<bool> = call_bridge_typed(backend, "notifyComposerInput", vec![]).await;
             tokio::time::sleep(Duration::from_millis(120)).await;
             if let Ok(retry_click) =
-                eval_js::<ClickSendResult>(backend, "window.__geminiHarnessBridge.clickSend()")
-                    .await
+                call_bridge_typed::<ClickSendResult>(backend, "clickSend", vec![]).await
                 && !retry_click.clicked_button
             {
                 let _ = backend.dispatch_enter().await;
@@ -833,11 +809,7 @@ impl BrowserManager {
         }
         if !dispatched {
             // Retry 2: final retry with trusted Enter key event
-            let _: Result<bool> = eval_js(
-                backend,
-                "window.__geminiHarnessBridge.notifyComposerInput()",
-            )
-            .await;
+            let _: Result<bool> = call_bridge_typed(backend, "notifyComposerInput", vec![]).await;
             let _ = backend.dispatch_enter().await;
             dispatched = Self::verify_dispatch_inner(
                 &g,
@@ -905,13 +877,12 @@ impl BrowserManager {
         let deadline = Instant::now() + Duration::from_secs(25);
         tokio::time::sleep(Duration::from_millis(50)).await;
         while Instant::now() < deadline {
-            let status: UploadStatus =
-                eval_js(backend, "window.__geminiHarnessBridge.getUploadStatus()")
-                    .await
-                    .unwrap_or(UploadStatus {
-                        pending: false,
-                        error: None,
-                    });
+            let status: UploadStatus = call_bridge_typed(backend, "getUploadStatus", vec![])
+                .await
+                .unwrap_or(UploadStatus {
+                    pending: false,
+                    error: None,
+                });
             if let Some(err) = status.error {
                 return Err(anyhow!("Gemini rejected uploaded file: {err}"));
             }
@@ -977,7 +948,7 @@ impl BrowserManager {
 
             let poll_step: Result<ExtractedResponse> = {
                 let mut g = self.inner.lock().await;
-                let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+                let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
                 if g.backend.is_none() {
                     return Err(anyhow!("Browser disconnected while waiting for Gemini"));
                 }
@@ -1002,7 +973,7 @@ impl BrowserManager {
                             return Err(anyhow!("Gemini rate limit: {msg}"));
                         }
                         let backend = g.backend.as_deref().unwrap();
-                        eval_js(backend, "window.__geminiHarnessBridge.extractResponse(-1)").await
+                        call_bridge_typed(backend, "extractResponse", vec![json!(-1)]).await
                     }
                     Err(e) => Err(e),
                 }
@@ -1162,7 +1133,7 @@ impl BrowserManager {
 
     pub async fn list_models(&self) -> Result<ModelListSnapshot> {
         let mut g = self.inner.lock().await;
-        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() {
             return Ok(ModelListSnapshot {
                 active_model: g.active_model.clone(),
@@ -1171,24 +1142,23 @@ impl BrowserManager {
         }
         if let Err(e) = Self::ensure_bridge_inner(&g).await {
             if is_cdp_closed_err(&e) {
-                Self::force_reattach_backend_inner(&mut g).await?;
+                Self::force_reattach_backend_inner(&mut g, &self.ext_hub).await?;
                 Self::ensure_bridge_inner(&g).await?;
             } else {
                 return Err(e);
             }
         }
         let backend = g.backend.as_deref().unwrap();
-        let snap: ModelListSnapshot =
-            match eval_js(backend, "window.__geminiHarnessBridge.listModels()").await {
-                Ok(s) => s,
-                Err(e) if is_transient_nav_err(&e) => {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    Self::ensure_bridge_inner(&g).await?;
-                    let backend = g.backend.as_deref().unwrap();
-                    eval_js(backend, "window.__geminiHarnessBridge.listModels()").await?
-                }
-                Err(e) => return Err(e),
-            };
+        let snap: ModelListSnapshot = match call_bridge_typed(backend, "listModels", vec![]).await {
+            Ok(s) => s,
+            Err(e) if is_transient_nav_err(&e) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Self::ensure_bridge_inner(&g).await?;
+                let backend = g.backend.as_deref().unwrap();
+                call_bridge_typed(backend, "listModels", vec![]).await?
+            }
+            Err(e) => return Err(e),
+        };
         if !snap.active_model.trim().is_empty() {
             g.active_model = snap.active_model.clone();
         }
@@ -1207,7 +1177,7 @@ impl BrowserManager {
         reasoning_level: Option<&str>,
     ) -> Result<ModelSelectOutcome> {
         let mut g = self.inner.lock().await;
-        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() {
             if !query.trim().is_empty() {
                 g.active_model = query.trim().to_string();
@@ -1220,18 +1190,17 @@ impl BrowserManager {
         }
         if let Err(e) = Self::ensure_bridge_inner(&g).await {
             if is_cdp_closed_err(&e) {
-                Self::force_reattach_backend_inner(&mut g).await?;
+                Self::force_reattach_backend_inner(&mut g, &self.ext_hub).await?;
                 Self::ensure_bridge_inner(&g).await?;
             } else {
                 return Err(e);
             }
         }
         let backend = g.backend.as_deref().unwrap();
-        let q_json = serde_json::to_string(query)?;
-        let r_json = serde_json::to_string(reasoning_level.unwrap_or(""))?;
-        let out: ModelSelectOutcome = eval_js(
+        let out: ModelSelectOutcome = call_bridge_typed(
             backend,
-            &format!("window.__geminiHarnessBridge.selectModel({q_json}, {r_json})"),
+            "selectModel",
+            vec![json!(query), json!(reasoning_level.unwrap_or(""))],
         )
         .await?;
         if !out.active_model.trim().is_empty() {
@@ -1247,13 +1216,13 @@ impl BrowserManager {
 
     async fn extract_latest_response_raw(&self) -> Result<ExtractedResponse> {
         let mut g = self.inner.lock().await;
-        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() {
             return Err(anyhow!("Browser is not connected"));
         }
         Self::ensure_bridge_inner(&g).await?;
         let backend = g.backend.as_deref().unwrap();
-        eval_js(backend, "window.__geminiHarnessBridge.extractResponse(-1)").await
+        call_bridge_typed(backend, "extractResponse", vec![json!(-1)]).await
     }
 
     pub async fn extract_latest_response(&self) -> Result<GeminiTurnOutput> {
@@ -1268,14 +1237,13 @@ impl BrowserManager {
         let g = self.inner.lock().await;
         if let Some(backend) = g.backend.as_deref() {
             let _ = Self::ensure_bridge_inner(&g).await;
-            let _: Result<bool> =
-                eval_js(backend, "window.__geminiHarnessBridge.clickStop()").await;
+            let _: Result<bool> = call_bridge_typed(backend, "clickStop", vec![]).await;
         }
         Ok(())
     }
 
-    /// Spawns a secondary browser tab in the active Chrome CDP session, prompts a clean Gemini
-    /// subagent conversation, waits for completion, and closes the secondary tab.
+    /// Spawns a secondary browser tab in the active Firefox profile via the local WebExtension,
+    /// prompts a clean Gemini subagent conversation, waits for completion, and closes the tab.
     pub async fn run_subagent_tab(
         &self,
         role: &str,
@@ -1283,33 +1251,19 @@ impl BrowserManager {
         model: Option<&str>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<GeminiTurnOutput> {
-        let (engine, debug_port, default_url, selectors) = {
+        let (default_url, selectors) = {
             let g = self.inner.lock().await;
-            (
-                g.engine,
-                g.debug_port,
-                g.default_url.clone(),
-                g.selectors.clone(),
-            )
+            (g.default_url.clone(), g.selectors.clone())
         };
-
-        if engine != BrowserEngine::Chrome {
-            return Err(anyhow!(
-                "Secondary-tab subagents currently require Chrome CDP (--browser chrome)"
-            ));
+        let hub = self.ext_hub.clone();
+        if !hub.is_connected().await {
+            return Err(anyhow!("Firefox extension bridge is not connected"));
         }
-        let port = debug_port.ok_or_else(|| anyhow!("Browser is not running with a CDP port"))?;
 
-        let target = cdp::create_cdp_target(port, &default_url).await?;
-        let target_id = target.id.clone();
-        let ws_url = target
-            .ws_url
-            .ok_or_else(|| anyhow!("Secondary tab missing webSocketDebuggerUrl"))?;
-
+        let tab_id = hub.create_tab(&default_url).await?;
         let result: Result<GeminiTurnOutput> = async {
-            let client = cdp::CdpClient::connect(&ws_url).await?;
-            let backend = cdp_backend::CdpBackend::new(client);
-            let selectors_json = serde_json::to_string(&selectors)?;
+            let backend = FirefoxExtBackend::new(hub.clone(), Some(tab_id));
+            let selectors_val = serde_json::to_value(&selectors)?;
 
             // Wait for secondary tab to hydrate and expose composer
             let ready_deadline = Instant::now() + Duration::from_secs(20);
@@ -1320,17 +1274,10 @@ impl BrowserManager {
                 if Instant::now() > ready_deadline {
                     return Err(anyhow!("Timed out waiting for secondary subagent tab to load"));
                 }
-                let _ = backend.eval_js_value(BRIDGE_JS).await;
-                let _ = backend
-                    .eval_js_value(&format!(
-                        "window.__geminiHarnessBridge && window.__geminiHarnessBridge.setSelectors({selectors_json})"
-                    ))
-                    .await;
-                if let Ok(st) = eval_js::<BridgeState>(
-                    &backend,
-                    "window.__geminiHarnessBridge.inspectState()",
-                )
-                .await
+                let _ =
+                    call_bridge_typed::<bool>(&backend, "setSelectors", vec![selectors_val.clone()])
+                        .await;
+                if let Ok(st) = call_bridge_typed::<BridgeState>(&backend, "inspectState", vec![]).await
                 {
                     if st.needs_login {
                         return Err(anyhow!("Google Sign-In required in secondary subagent tab"));
@@ -1343,34 +1290,26 @@ impl BrowserManager {
             };
 
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                let q_json = serde_json::to_string(m)?;
-                let _: Result<ModelSelectOutcome> = eval_js(
-                    &backend,
-                    &format!("window.__geminiHarnessBridge.selectModel({q_json}, '')"),
-                )
-                .await;
+                let _: Result<ModelSelectOutcome> =
+                    call_bridge_typed(&backend, "selectModel", vec![json!(m), json!("")]).await;
             }
 
             let full_prompt = format!(
                 "[SUBAGENT ROLE: {role}]\nProvide a concise, accurate, structured response for the parent agent.\n\n{prompt}"
             );
             let _: Result<bool> =
-                eval_js(&backend, "window.__geminiHarnessBridge.focusAndClearComposer()").await;
-            let text_json = serde_json::to_string(&full_prompt)?;
-            let pasted: bool = eval_js(
-                &backend,
-                &format!("window.__geminiHarnessBridge.pasteTextAtomic({text_json})"),
-            )
-            .await
-            .unwrap_or(false);
+                call_bridge_typed(&backend, "focusAndClearComposer", vec![]).await;
+            let pasted: bool =
+                call_bridge_typed(&backend, "pasteTextAtomic", vec![json!(full_prompt)])
+                    .await
+                    .unwrap_or(false);
             if !pasted {
                 backend.insert_text(&full_prompt).await?;
             }
-            let _: Result<bool> =
-                eval_js(&backend, "window.__geminiHarnessBridge.notifyComposerInput()").await;
+            let _: Result<bool> = call_bridge_typed(&backend, "notifyComposerInput", vec![]).await;
             tokio::time::sleep(Duration::from_millis(120)).await;
             let click_res: ClickSendResult =
-                eval_js(&backend, "window.__geminiHarnessBridge.clickSend()").await?;
+                call_bridge_typed(&backend, "clickSend", vec![]).await?;
             if !click_res.clicked_button {
                 backend.dispatch_enter().await?;
             }
@@ -1385,15 +1324,14 @@ impl BrowserManager {
 
             loop {
                 if *cancel_rx.borrow() {
-                    let _: Result<bool> =
-                        eval_js(&backend, "window.__geminiHarnessBridge.clickStop()").await;
+                    let _: Result<bool> = call_bridge_typed(&backend, "clickStop", vec![]).await;
                     return Err(anyhow!("Subagent aborted by user"));
                 }
                 if start.elapsed() > max_wait {
                     return Err(anyhow!("Subagent timed out after {}s", max_wait.as_secs()));
                 }
                 let poll_res: ExtractedResponse =
-                    eval_js(&backend, "window.__geminiHarnessBridge.extractResponse(-1)").await?;
+                    call_bridge_typed(&backend, "extractResponse", vec![json!(-1)]).await?;
                 if poll_res.response_count > prev_count {
                     saw_response = true;
                     if poll_res.thoughts != last_thoughts {
@@ -1434,7 +1372,7 @@ impl BrowserManager {
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     _ = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
-                            let _: Result<bool> = eval_js(&backend, "window.__geminiHarnessBridge.clickStop()").await;
+                            let _: Result<bool> = call_bridge_typed(&backend, "clickStop", vec![]).await;
                             return Err(anyhow!("Subagent aborted by user"));
                         }
                     }
@@ -1443,14 +1381,14 @@ impl BrowserManager {
         }
         .await;
 
-        let _ = cdp::close_cdp_target(port, &target_id).await;
+        let _ = hub.close_tab(tab_id).await;
         result
     }
 
     /// Reads live quota / usage limits directly from Gemini Web's Settings -> Usage Limits view.
     pub async fn read_live_quota(&self) -> Result<crate::quota::LiveQuotaSnapshot> {
         let mut g = self.inner.lock().await;
-        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g, &self.ext_hub).await;
         if g.backend.is_none() {
             return Ok(crate::quota::LiveQuotaSnapshot {
                 source: "unavailable".to_string(),
@@ -1460,18 +1398,15 @@ impl BrowserManager {
         }
         if let Err(e) = Self::ensure_bridge_inner(&g).await {
             if is_cdp_closed_err(&e) {
-                Self::force_reattach_backend_inner(&mut g).await?;
+                Self::force_reattach_backend_inner(&mut g, &self.ext_hub).await?;
                 Self::ensure_bridge_inner(&g).await?;
             } else {
                 return Err(e);
             }
         }
         let backend = g.backend.as_deref().unwrap();
-        let raw: RawUsageLimitsResult = eval_js(
-            backend,
-            "window.__geminiHarnessBridge.readUsageLimitsPage()",
-        )
-        .await?;
+        let raw: RawUsageLimitsResult =
+            call_bridge_typed(backend, "readUsageLimitsPage", vec![]).await?;
         let now = chrono::Utc::now().to_rfc3339();
         if !raw.available {
             return Ok(crate::quota::LiveQuotaSnapshot {
@@ -1510,13 +1445,8 @@ impl BrowserManager {
             .backend
             .as_deref()
             .ok_or_else(|| anyhow!("Browser backend not connected"))?;
-        let _: bool = eval_js(backend, BRIDGE_JS).await?;
-        let sel_json = serde_json::to_string(&g.selectors)?;
-        let _: bool = eval_js(
-            backend,
-            &format!("window.__geminiHarnessBridge.setSelectors({sel_json})"),
-        )
-        .await?;
+        let sel_val = serde_json::to_value(&g.selectors)?;
+        let _: bool = call_bridge_typed(backend, "setSelectors", vec![sel_val]).await?;
         Ok(())
     }
 
@@ -1525,22 +1455,25 @@ impl BrowserManager {
             .backend
             .as_deref()
             .ok_or_else(|| anyhow!("Browser backend not connected"))?;
-        eval_js(backend, "window.__geminiHarnessBridge.inspectState()").await
+        call_bridge_typed(backend, "inspectState", vec![]).await
     }
 
-    async fn reattach_backend_if_needed_inner(g: &mut BrowserInner) -> Result<()> {
-        let needs_reattach = g.debug_port.is_some()
-            && (g.backend.is_none() || g.backend.as_ref().is_some_and(|c| c.is_closed()));
-        if needs_reattach {
-            Self::force_reattach_backend_inner(g).await?;
+    async fn reattach_backend_if_needed_inner(
+        g: &mut BrowserInner,
+        ext_hub: &FirefoxExtHub,
+    ) -> Result<()> {
+        let needs_reattach =
+            g.backend.is_none() || g.backend.as_ref().is_some_and(|c| c.is_closed());
+        if needs_reattach && ext_hub.is_connected().await {
+            Self::force_reattach_backend_inner(g, ext_hub).await?;
         }
         Ok(())
     }
 
-    async fn force_reattach_backend_inner(g: &mut BrowserInner) -> Result<()> {
-        let Some(port) = g.debug_port else {
-            return Err(anyhow!("Browser backend not connected"));
-        };
+    async fn force_reattach_backend_inner(
+        g: &mut BrowserInner,
+        ext_hub: &FirefoxExtHub,
+    ) -> Result<()> {
         if let Some(child) = g.child.as_mut()
             && let Ok(Some(_exit)) = child.try_wait()
         {
@@ -1549,80 +1482,24 @@ impl BrowserManager {
             g.job = None;
             g.debug_port = None;
             g.attached_target_id = None;
-            return Err(anyhow!("Browser process exited"));
+            if !ext_hub.is_connected().await {
+                return Err(anyhow!("Firefox process exited"));
+            }
         }
-
-        g.backend = None;
-        g.attached_target_id = None;
-        if g.engine == BrowserEngine::Firefox {
-            let bidi = connect_firefox_bidi_with_retry(
-                port,
-                g.firefox_container_mode,
-                None,
-                Duration::from_secs(5),
-            )
-            .await?;
-            g.attached_target_id = Some(bidi.context_id().to_string());
-            g.backend = Some(Box::new(bidi));
+        if g.backend.as_ref().is_some_and(|b| !b.is_closed()) {
             return Ok(());
         }
-        let target = wait_for_page_target(port, Duration::from_secs(4)).await?;
-        let ws_url = target
-            .ws_url
-            .clone()
-            .ok_or_else(|| anyhow!("CDP target missing webSocketDebuggerUrl"))?;
-        let cdp = CdpClient::connect(&ws_url).await?;
-        cdp.enable_domains().await?;
-        g.attached_target_id = Some(target.id);
-        g.backend = Some(Box::new(CdpBackend::new(cdp)));
-        Ok(())
+        if ext_hub.is_connected().await {
+            g.attached_target_id = Some("firefox-ext-primary".to_string());
+            g.backend = Some(Box::new(FirefoxExtBackend::new(ext_hub.clone(), None)));
+            return Ok(());
+        }
+        Err(anyhow!("Firefox extension bridge not connected"))
     }
 
-    /// When the user clicks "Switch account" / "Use another account" in visible Chrome,
-    /// Google may open a new tab on accounts.google.com while keeping the original tab open.
-    /// Follow that active auth tab if our current target is not on accounts.google.com.
-    async fn follow_auth_tab_if_opened_inner(g: &mut BrowserInner) {
-        if g.headless || g.engine != BrowserEngine::Chrome {
-            return;
-        }
-        let Some(port) = g.debug_port else {
-            return;
-        };
-        let Ok(targets) = list_cdp_targets(port).await else {
-            return;
-        };
-        let pages: Vec<_> = targets
-            .into_iter()
-            .filter(|t| t.target_type == "page" && t.ws_url.is_some())
-            .collect();
+    async fn follow_auth_tab_if_opened_inner(_g: &mut BrowserInner) {}
 
-        let current_gone = g
-            .attached_target_id
-            .as_deref()
-            .is_some_and(|id| !pages.iter().any(|p| p.id == id));
-
-        let auth_tab = pages.iter().find(|t| {
-            t.url.contains("accounts.google.com")
-                && g.attached_target_id.as_deref() != Some(t.id.as_str())
-        });
-
-        let target_to_follow = if current_gone {
-            pick_best_page_target(&pages).cloned()
-        } else {
-            auth_tab.cloned()
-        };
-
-        if let Some(target) = target_to_follow
-            && let Some(ws_url) = target.ws_url.clone()
-            && let Ok(cdp) = CdpClient::connect(&ws_url).await
-            && cdp.enable_domains().await.is_ok()
-        {
-            g.attached_target_id = Some(target.id);
-            g.backend = Some(Box::new(CdpBackend::new(cdp)));
-        }
-    }
-
-    async fn refresh_health_inner(g: &mut BrowserInner) -> Result<()> {
+    async fn refresh_health_inner(g: &mut BrowserInner, ext_hub: &FirefoxExtHub) -> Result<()> {
         if let Some(child) = g.child.as_mut()
             && let Ok(Some(_exit)) = child.try_wait()
         {
@@ -1631,13 +1508,15 @@ impl BrowserManager {
             g.job = None;
             g.debug_port = None;
             g.attached_target_id = None;
-            let msg =
-                "Browser process exited. Toggle Show Browser or Re-check to restart.".to_string();
-            g.status = BrowserStatus::Error(msg.clone());
-            return Err(anyhow!(msg));
+            if !ext_hub.is_connected().await {
+                let msg = "Browser process exited. Toggle Show Browser or Re-check to restart."
+                    .to_string();
+                g.status = BrowserStatus::Error(msg.clone());
+                return Err(anyhow!(msg));
+            }
         }
 
-        if let Err(e) = Self::reattach_backend_if_needed_inner(g).await {
+        if let Err(e) = Self::reattach_backend_if_needed_inner(g, ext_hub).await {
             g.status = BrowserStatus::Error(format!("Bridge unavailable: {e}"));
             return Err(e);
         }
@@ -1645,7 +1524,7 @@ impl BrowserManager {
 
         if let Err(e) = Self::ensure_bridge_inner(g).await {
             if is_cdp_closed_err(&e) {
-                if Self::force_reattach_backend_inner(g).await.is_ok()
+                if Self::force_reattach_backend_inner(g, ext_hub).await.is_ok()
                     && Self::ensure_bridge_inner(g).await.is_ok()
                 {
                     // Reattached cleanly after tab replacement or account switch
@@ -1665,7 +1544,7 @@ impl BrowserManager {
         let state = match Self::inspect_bridge_state_inner(g).await {
             Ok(s) => s,
             Err(e) if is_cdp_closed_err(&e) => {
-                if Self::force_reattach_backend_inner(g).await.is_ok()
+                if Self::force_reattach_backend_inner(g, ext_hub).await.is_ok()
                     && Self::ensure_bridge_inner(g).await.is_ok()
                 {
                     Self::inspect_bridge_state_inner(g).await?
@@ -1715,18 +1594,11 @@ impl BrowserManager {
 
 fn is_cdp_closed_err(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
-    msg.contains("CDP WebSocket connection closed")
-        || msg.contains("CDP writer channel closed")
-        || msg.contains("CDP response channel dropped")
-        || msg.contains("CDP not connected")
-        || msg.contains("Firefox BiDi WebSocket connection closed")
-        || msg.contains("Firefox BiDi writer channel closed")
-        || msg.contains("Firefox BiDi response channel dropped")
+    msg.contains("Firefox extension WebSocket disconnected")
+        || msg.contains("Firefox extension writer channel closed")
+        || msg.contains("Firefox extension response channel dropped")
+        || msg.contains("Firefox extension bridge not connected")
         || msg.contains("Browser backend not connected")
-        || msg.contains("No target with given id")
-        || msg.contains("Target closed")
-        || msg.contains("Session closed")
-        || msg.contains("Inspected target navigated or closed")
 }
 
 fn is_transient_nav_err(err: &anyhow::Error) -> bool {
@@ -1735,78 +1607,47 @@ fn is_transient_nav_err(err: &anyhow::Error) -> bool {
         || msg.contains("Cannot find context with specified id")
         || msg.contains("Cannot find default execution context")
         || msg.contains("Inspected target navigated")
+        || msg.contains("Receiving end does not exist")
+        || msg.contains("Could not establish connection")
+        || msg.contains("Message manager disconnected")
+        || msg.contains("The frame was removed")
+        || msg.contains("Gemini Harness bridge not initialized on page")
+        || msg.contains("Missing host permission")
 }
 
-fn pick_free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
-}
-
-fn pick_best_page_target(pages: &[CdpTargetInfo]) -> Option<&CdpTargetInfo> {
-    pages
-        .iter()
-        .find(|t| t.url.contains("accounts.google.com"))
-        .or_else(|| pages.iter().find(|t| t.url.contains("gemini.google.com")))
-        .or_else(|| {
-            pages.iter().find(|t| {
-                !t.url.starts_with("chrome://")
-                    && !t.url.starts_with("chrome-extension://")
-                    && !t.url.starts_with("devtools://")
-                    && t.url != "about:blank"
-            })
-        })
-        .or_else(|| {
-            pages.iter().find(|t| {
-                !t.url.starts_with("chrome://") && !t.url.starts_with("chrome-extension://")
-            })
-        })
-        .or_else(|| pages.first())
-}
-
-async fn wait_for_page_target(port: u16, timeout: Duration) -> Result<CdpTargetInfo> {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(targets) = list_cdp_targets(port).await {
-            let pages: Vec<_> = targets
-                .into_iter()
-                .filter(|t| t.target_type == "page" && t.ws_url.is_some())
-                .collect();
-            if let Some(chosen) = pick_best_page_target(&pages) {
-                return Ok(chosen.clone());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+/// Opens the local Antigravity Web UI URL in the user's main default browser.
+pub fn launch_app_window(ui_url: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", ui_url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Failed to open Web UI in default browser")?;
+        Ok(())
     }
-    Err(anyhow!(
-        "Chrome DevTools page target did not appear on port {port} within {}s",
-        timeout.as_secs()
-    ))
-}
-
-/// Launches the local Antigravity Web UI in a standalone borderless Chrome `--app=...` window.
-pub fn launch_app_window(chrome_path: &Path, ui_url: &str, data_dir: &Path) -> Result<()> {
-    if !chrome_path.is_file() {
-        return Err(anyhow!(
-            "Chrome binary not found at {}",
-            chrome_path.display()
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(ui_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Failed to open Web UI in default browser")?;
+        Ok(())
     }
-    let app_profile = data_dir.join("ui-app-profile");
-    let _ = std::fs::create_dir_all(&app_profile);
-    Command::new(chrome_path)
-        .arg(format!("--app={ui_url}"))
-        .arg(format!(
-            "--user-data-dir={}",
-            strip_verbatim_prefix(app_profile).display()
-        ))
-        .arg("--window-size=1440,920")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-session-crashed-bubble")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Failed to launch Chrome app window")?;
-    Ok(())
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(ui_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Failed to open Web UI in default browser")?;
+        Ok(())
+    }
 }

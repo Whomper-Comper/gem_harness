@@ -3,13 +3,13 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Unified async browser driver interface supporting Chrome CDP and Firefox WebDriver BiDi.
+/// Unified async browser driver interface for Firefox (real profile + local WebExtension bridge).
 pub trait BrowserBackend: Send + Sync {
     fn engine_name(&self) -> &'static str;
     fn is_closed(&self) -> bool;
     fn navigate<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<()>>;
-    fn eval_js_value<'a>(&'a self, expression: &'a str) -> BoxFuture<'a, Result<Value>>;
-    fn install_preload_script<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn call_bridge<'a>(&'a self, method: &'a str, args: Vec<Value>)
+    -> BoxFuture<'a, Result<Value>>;
     fn insert_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<()>>;
     fn dispatch_enter<'a>(&'a self) -> BoxFuture<'a, Result<()>>;
     fn upload_files<'a>(
@@ -20,10 +20,11 @@ pub trait BrowserBackend: Send + Sync {
     fn close_browser<'a>(&'a self) -> BoxFuture<'a, ()>;
 }
 
-pub async fn eval_js<T: DeserializeOwned>(
+pub async fn call_bridge_typed<T: DeserializeOwned>(
     backend: &dyn BrowserBackend,
-    expression: &str,
+    method: &str,
+    args: Vec<Value>,
 ) -> Result<T> {
-    let value = backend.eval_js_value(expression).await?;
-    serde_json::from_value(value).context("Failed to deserialize JS eval result")
+    let value = backend.call_bridge(method, args).await?;
+    serde_json::from_value(value).context("Failed to deserialize bridge call result")
 }

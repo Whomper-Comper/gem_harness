@@ -1,0 +1,35 @@
+{
+  "manifest_version": 2,
+  "name": "Gemini Harness Bridge",
+  "version": "0.4.0",
+  "description": "Local WebSocket bridge connecting a normal Firefox profile to gemini-harness without WebDriver/bot flags.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gemini-harness-bridge@local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "storage",
+    "https://gemini.google.com/*",
+    "https://accounts.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://accounts.google.com/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["bridge.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

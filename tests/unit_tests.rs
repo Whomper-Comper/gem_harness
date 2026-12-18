@@ -538,12 +538,11 @@ fn account_profiles_and_tmp_payload_sweep_work() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = HarnessConfig {
         data_dir: tmp.path().to_path_buf(),
-        chrome_path: Some(PathBuf::from(r"C:\Chrome\chrome.exe")),
         ..HarnessConfig::default()
     };
 
     let def_dir = cfg.resolved_profile_dir();
-    assert_eq!(def_dir, tmp.path().join("profiles").join("chrome-profile"));
+    assert_eq!(def_dir, tmp.path().join("profiles").join("firefox-profile"));
 
     cfg.account = Some("work".to_string());
     let work_dir = cfg.resolved_profile_dir();
@@ -553,7 +552,7 @@ fn account_profiles_and_tmp_payload_sweep_work() {
             .join("profiles")
             .join("accounts")
             .join("work")
-            .join("chrome-profile")
+            .join("firefox-profile")
     );
     std::fs::create_dir_all(work_dir.join("Default")).unwrap();
 
@@ -851,25 +850,23 @@ async fn build4_discord_bridge_connect_rpc_and_callbacks_work() {
 }
 
 #[tokio::test]
-async fn build5_firefox_bidi_profile_container_and_mock_session_work() {
-    use futures_util::{SinkExt, StreamExt};
-    use gemini_harness::browser::backend::{BrowserBackend, eval_js};
-    use gemini_harness::browser::firefox_bidi::{
-        FirefoxBidiClient, HARNESS_CONTAINER_ID, HARNESS_CONTAINER_NAME, bidi_remote_value_to_json,
-        bootstrap_firefox_profile, build_firefox_launch_args,
+async fn build5_firefox_real_profile_and_ext_bridge_work() {
+    use gemini_harness::browser::backend::{BrowserBackend, call_bridge_typed};
+    use gemini_harness::browser::firefox_ext::{
+        EXTENSION_ID, FirefoxExtBackend, FirefoxExtHub, HARNESS_CONTAINER_ID,
+        HARNESS_CONTAINER_NAME, bootstrap_firefox_profile, build_firefox_launch_args,
     };
+    use gemini_harness::browser::selectors::SelectorsConfig;
+    use gemini_harness::browser::{BrowserManager, BrowserStatus};
     use gemini_harness::config::{BrowserEngine, FirefoxContainerMode};
     use serde_json::json;
-    use tokio_tungstenite::tungstenite::Message;
+    use std::collections::HashMap;
 
     assert_eq!(
         BrowserEngine::parse_str("firefox"),
         Some(BrowserEngine::Firefox)
     );
-    assert_eq!(
-        BrowserEngine::parse_str("chrome"),
-        Some(BrowserEngine::Chrome)
-    );
+    assert_eq!(BrowserEngine::parse_str("chrome"), None);
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = HarnessConfig {
@@ -881,13 +878,43 @@ async fn build5_firefox_bidi_profile_container_and_mock_session_work() {
     cfg.account = Some("work".to_string());
     assert!(cfg.resolved_profile_dir().ends_with("firefox-profile"));
 
-    // Profile bootstrap: low-RAM user.js + persistent Gemini Harness container
+    // Seed a stale unpacked extension folder to confirm bootstrap removes it and writes .xpi
     let prof = tmp.path().join("ff-prof");
-    bootstrap_firefox_profile(&prof, "work", FirefoxContainerMode::MultiAccount).unwrap();
+    let stale_unpacked = prof.join("extensions").join(EXTENSION_ID);
+    std::fs::create_dir_all(&stale_unpacked).unwrap();
+    std::fs::write(stale_unpacked.join("manifest.json"), "{}").unwrap();
+
+    bootstrap_firefox_profile(
+        &prof,
+        "work",
+        FirefoxContainerMode::MultiAccount,
+        4567,
+        "tok-secret-123",
+    )
+    .unwrap();
+    assert!(!stale_unpacked.exists());
+
     let user_js = std::fs::read_to_string(prof.join("user.js")).unwrap();
     assert!(user_js.contains("privacy.userContext.enabled"));
-    assert!(user_js.contains("dom.ipc.processCount"));
-    assert!(user_js.contains("browser.cache.disk.enable"));
+    assert!(user_js.contains("extensions.autoDisableScopes"));
+    assert!(user_js.contains("extensions.enabledScopes"));
+    assert!(user_js.contains("extensions.langpacks.signatures.required"));
+
+    let xpi_path = prof.join("extensions").join(format!("{EXTENSION_ID}.xpi"));
+    assert!(xpi_path.is_file());
+    let xpi_bytes = std::fs::read(&xpi_path).unwrap();
+    let entries = parse_stored_zip(&xpi_bytes);
+    assert!(entries.contains_key("manifest.json"));
+    assert!(entries.contains_key("bridge.js"));
+    assert!(entries.contains_key("content.js"));
+    assert!(entries.contains_key("background.js"));
+    let bg_js = std::str::from_utf8(&entries["background.js"]).unwrap();
+    assert!(bg_js.contains("const BRIDGE_PORT = 4567;"));
+    assert!(bg_js.contains("const BRIDGE_TOKEN = \"tok-secret-123\";"));
+    let manifest_str = std::str::from_utf8(&entries["manifest.json"]).unwrap();
+    assert!(manifest_str.contains("\"bridge.js\""));
+    let content_str = std::str::from_utf8(&entries["content.js"]).unwrap();
+    assert!(!content_str.contains("new Function"));
 
     let containers: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(prof.join("containers.json")).unwrap())
@@ -904,78 +931,129 @@ async fn build5_firefox_bidi_profile_container_and_mock_session_work() {
             .any(|i| { i["name"].as_str() == Some("Gemini Harness (work)") })
     );
 
-    let args = build_firefox_launch_args(&prof, 9222, true, "https://gemini.google.com/app");
+    // Launch args MUST NOT include --remote-debugging-port or --marionette (bot flags)
+    let args = build_firefox_launch_args(&prof, true, "https://gemini.google.com/app");
     assert!(args.contains(&"-profile".to_string()));
     assert!(args.contains(&"-no-remote".to_string()));
-    assert!(args.contains(&"--remote-debugging-port".to_string()));
     assert!(args.contains(&"--headless".to_string()));
+    assert!(!args.iter().any(|a| a.contains("remote-debugging")));
+    assert!(!args.iter().any(|a| a.contains("marionette")));
 
-    // RemoteValue decoding
-    let decoded = bidi_remote_value_to_json(&json!({
-        "type": "object",
-        "value": [
-            ["ok", { "type": "boolean", "value": true }],
-            ["items", { "type": "array", "value": [{ "type": "number", "value": 42 }] }]
-        ]
-    }));
-    assert_eq!(decoded["ok"], json!(true));
-    assert_eq!(decoded["items"][0], json!(42));
-
-    // Live WebSocket mock WebDriver BiDi handshake & commands
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    // Mock WebExtension structured bridge_call RPC round-trip (zero eval)
+    let hub = FirefoxExtHub::new();
+    let (mut rx, pending, closed) = hub.register_connection().await;
+    let responder = tokio::spawn(async move {
         let mut methods = Vec::new();
-        while let Some(Ok(Message::Text(txt))) = ws.next().await {
-            let req: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+        while let Some(raw) = rx.recv().await {
+            let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
             let id = req["id"].as_u64().unwrap();
             let method = req["method"].as_str().unwrap().to_string();
             methods.push(method.clone());
             let result = match method.as_str() {
-                "session.new" => json!({ "sessionId": "bidi-1", "capabilities": {} }),
-                "browsingContext.getTree" => json!({ "contexts": [{ "context": "tab-ctx-1" }] }),
-                "script.evaluate" => json!({
-                    "type": "success",
-                    "result": { "type": "string", "value": "hello-bidi" }
-                }),
-                _ => json!({}),
+                "bridge_call" => {
+                    assert_eq!(req["params"]["method"], json!("composerTextLength"));
+                    assert_eq!(req["params"]["args"], json!([]));
+                    json!(42)
+                }
+                _ => json!(true),
             };
-            let resp = json!({ "type": "success", "id": id, "result": result });
-            ws.send(Message::Text(resp.to_string().into()))
-                .await
-                .unwrap();
-            if method == "browser.close" {
+            let resp = json!({ "id": id, "ok": true, "result": result }).to_string();
+            FirefoxExtHub::handle_incoming_message(&pending, &resp).await;
+            if method == "dispatch_enter" {
                 break;
             }
         }
         methods
     });
 
-    let ws_url = format!("ws://127.0.0.1:{port}/session");
-    let client = FirefoxBidiClient::connect(
-        &ws_url,
-        FirefoxContainerMode::PersistentContainer,
-        Some("https://gemini.google.com/app"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(client.engine_name(), "firefox");
-    assert_eq!(client.context_id(), "tab-ctx-1");
-    let val: String = eval_js(&client, "'hello-bidi'").await.unwrap();
-    assert_eq!(val, "hello-bidi");
-    client.dispatch_enter().await.unwrap();
-    client.close_browser().await;
+    let backend = FirefoxExtBackend::new(hub.clone(), None);
+    assert_eq!(backend.engine_name(), "firefox");
+    let len: usize = call_bridge_typed(&backend, "composerTextLength", vec![])
+        .await
+        .unwrap();
+    assert_eq!(len, 42);
+    backend.dispatch_enter().await.unwrap();
+    backend.close_browser().await;
+    assert!(!closed.load(std::sync::atomic::Ordering::Acquire));
 
-    let methods = server.await.unwrap();
-    assert!(methods.contains(&"session.new".to_string()));
-    assert!(methods.contains(&"session.subscribe".to_string()));
-    assert!(methods.contains(&"browsingContext.getTree".to_string()));
-    assert!(methods.contains(&"browsingContext.navigate".to_string()));
-    assert!(methods.contains(&"script.evaluate".to_string()));
-    assert!(methods.contains(&"input.performActions".to_string()));
-    assert!(methods.contains(&"browser.close".to_string()));
+    let methods = responder.await.unwrap();
+    assert!(methods.contains(&"bridge_call".to_string()));
+    assert!(!methods.contains(&"eval".to_string()));
+    assert!(methods.contains(&"dispatch_enter".to_string()));
+
+    // Verify BrowserManager auto-attaches on late extension connection & inspect_health()
+    let mgr = BrowserManager::new(
+        tmp.path().join("missing-firefox.exe"),
+        prof.clone(),
+        "https://gemini.google.com/app".to_string(),
+        SelectorsConfig::default(),
+        true,
+    );
+    let mgr_hub = mgr.ext_hub();
+    let (mut mgr_rx, mgr_pending, mgr_closed) = mgr_hub.register_connection().await;
+    let mgr_pending_task = mgr_pending.clone();
+    let mgr_responder = tokio::spawn(async move {
+        while let Some(raw) = mgr_rx.recv().await {
+            let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let bridge_method = req["params"]["method"].as_str().unwrap_or("");
+            let result = match bridge_method {
+                "setSelectors" => json!(true),
+                "inspectState" => json!({
+                    "url": "https://gemini.google.com/app",
+                    "ready": true,
+                    "needsLogin": false,
+                    "rateLimited": false,
+                    "isStreaming": false,
+                    "responseCount": 0,
+                    "userQueryCount": 0,
+                    "activeModel": "2.5 Pro"
+                }),
+                _ => json!(null),
+            };
+            let resp = json!({ "id": id, "ok": true, "result": result }).to_string();
+            FirefoxExtHub::handle_incoming_message(&mgr_pending_task, &resp).await;
+        }
+    });
+
+    let snap = mgr.inspect_health().await.unwrap();
+    assert_eq!(snap.status, BrowserStatus::Ready);
+    assert_eq!(snap.current_url, "https://gemini.google.com/app");
+    assert_eq!(snap.active_model, "2.5 Pro");
+
+    mgr_hub.mark_disconnected(&mgr_pending, &mgr_closed).await;
+    mgr_responder.abort();
+    let disconnected = mgr.on_extension_disconnected().await;
+    assert_eq!(disconnected.status, BrowserStatus::Stopped);
+
+    fn parse_stored_zip(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
+        let mut out = HashMap::new();
+        let mut pos = 0usize;
+        while pos + 30 <= bytes.len() {
+            let sig = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+            if sig != 0x0403_4b50 {
+                break;
+            }
+            let method = u16::from_le_bytes(bytes[pos + 8..pos + 10].try_into().unwrap());
+            assert_eq!(method, 0);
+            let comp_size =
+                u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(bytes[pos + 26..pos + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+            let name_start = pos + 30;
+            let data_start = name_start + name_len + extra_len;
+            let data_end = data_start + comp_size;
+            let name = std::str::from_utf8(&bytes[name_start..name_start + name_len])
+                .unwrap()
+                .to_string();
+            out.insert(name, bytes[data_start..data_end].to_vec());
+            pos = data_end;
+        }
+        assert!(pos + 22 <= bytes.len());
+        out
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
 # `gemini-harness` — Antigravity-Style Gemini Web Harness (v0.3.1)
 
-A single-binary Rust local agentic coding and automation harness backed by your authenticated `https://gemini.google.com` web session over Chrome DevTools Protocol (CDP) or Firefox WebDriver BiDi, paired with a dedicated Antigravity-style pure-black dark IDE Web UI.
+A single-binary Rust local agentic coding and automation harness backed by your authenticated `https://gemini.google.com` web session via a real **Firefox** profile (prioritizing Firefox Nightly / Developer Edition) and a local WebExtension `.xpi` bridge (no WebDriver/bot flags), paired with a dedicated Antigravity-style pure-black dark IDE Web UI.
 
 ## Key Features
 
-- **Antigravity-Style Local Web UI** (`http://127.0.0.1:3141`, or standalone borderless window with `--app`):
+- **Antigravity-Style Local Web UI** (`http://127.0.0.1:3141`, or auto-opened in your default browser with `--app`):
   - Clean chat stream with collapsible `<details>` tool-execution cards, live streaming command output, Markdown tables, syntax-highlighted code blocks (`web/highlight.js`), inline colorized unified diffs, and 1-click **Revert** via pre-edit SQLite snapshots.
   - Tabbed right-hand side panel (**Overview**, **Changes**, **Agents**, **Artifacts**, **Terminal**, **Protocol**) with `Ctrl+Shift+B` toggle / `Ctrl+Shift+M` maximize, plus interactive text/code artifact **Preview**, **Comment in Chat** quoting, and **Export PDF**.
   - Native branding & SVG/PNG/ICO app icons (`build.rs` `winresource`, `/favicon.ico`, `web/icons.js`), non-blocking dark toasts and `<dialog>` modals, vertical tool rail, and `Ctrl+K` command palette.
@@ -26,11 +26,11 @@ A single-binary Rust local agentic coding and automation harness backed by your 
   - Built-in **Rules** modal lets you inspect active instruction layers and edit/save Global or Workspace `AGENTS.md` live.
 - **Local Composer Slash Commands**:
   - `/model [query]`, `/think <fast|medium|deep>`, `/quota`, `/rules`, `/workspace`, `/browser`, `/export`, `/handoff`, and `/new`.
-- **Dual Browser Engines (Chrome CDP + Firefox WebDriver BiDi), Multi-Account Identity & Reliable Dispatch**:
-  - **Chrome CDP** (`--browser chrome`, default) and **Firefox WebDriver BiDi** (`--browser firefox`, dedicated low-RAM `-profile -no-remote` with persistent `"Gemini Harness"` container tab isolation) unified behind `BrowserBackend`.
-  - Persistent browser-specific profiles under `%LOCALAPPDATA%\gemini-harness\profiles\` without `--enable-automation`.
+- **Real Firefox Profile + `.xpi` WebExtension Bridge, Multi-Account Identity & Reliable Dispatch**:
+  - Prioritizes **Firefox Nightly** and **Firefox Developer Edition** (falling back to standard Firefox) with isolated `-profile <dir> -no-remote` profiles under `%LOCALAPPDATA%\gemini-harness\profiles\` and a persistent `"Gemini Harness"` container tab — zero `--remote-debugging-port` or `--marionette` bot flags so Google Sign-In works cleanly.
+  - Auto-packages `<profile>/extensions/gemini-harness-bridge@local.xpi` with the active server port and per-launch auth token, connects over `/ws/firefox-bridge?token=...`, auto-attaches on connection/Re-check, and dispatches CSP-safe `bridge_call` RPCs without `eval()` or `new Function()`.
   - **Multi-Account Switcher with Avatar & Email Indicator**: Pass `--account <name>` or switch/add accounts live from Settings or the alert banner (`GET /api/browser/accounts`, `POST /api/browser/accounts/switch`); caches each signed-in Google account's avatar, display name, and email in SQLite and displays it on the topbar browser pill and Settings switcher.
-  - Fast atomic composer paste (`pasteTextAtomic` with `Input.insertText` fallback), direct `DOM.setFileInputFiles` upload fast-path, auto-deleting temp `.md` `[TOOL_RESULTS]` transport for oversized tool replies (`TempPayloadGuard`), and strict dispatch verification (`user_query_count` / `response_count` / `is_streaming`) with trusted `Enter` fallback.
+  - Fast atomic composer paste (`pasteTextAtomic` with `insert_text` / `insertTextFallback` fallback), direct `input[type='file']` upload fast-path, auto-deleting temp `.md` `[TOOL_RESULTS]` transport for oversized tool replies (`TempPayloadGuard`), and strict dispatch verification (`user_query_count` / `response_count` / `is_streaming`) with `Enter` fallback.
   - Flip **Show Browser** ON anytime from the top bar, sidebar, or Settings to sign into `accounts.google.com` or inspect the live page; flip OFF to return to headless mode while preserving the active `gemini.google.com/app/...` URL.
 - **Full Structured Tool Loop (Batched Parallel Execution)**:
   - `run_command` (Windows Job Object process-tree kill on timeout/stop, partial timeout output preservation, closed stdin, live streaming stdout/stderr, full output logs)
@@ -51,16 +51,16 @@ A single-binary Rust local agentic coding and automation harness backed by your 
 cargo run --release
 ```
 
-Open the tokenized URL printed in your terminal, or pass `--app` to launch a standalone app window automatically:
+Open the tokenized URL printed in your terminal, or pass `--app` to open the Web UI in your default browser automatically:
 
 ```powershell
 cargo run --release -- --app --workspace "C:\path\to\your\project"
 ```
 
-To use Firefox WebDriver BiDi instead of Chrome:
+To point at a specific Firefox executable or custom profile directory:
 
 ```powershell
-cargo run --release -- --browser firefox --workspace "C:\path\to\your\project"
+cargo run --release -- --firefox "C:\Program Files\Firefox Nightly\firefox.exe" --workspace "C:\path\to\your\project"
 ```
 
 ### CLI Options
@@ -69,18 +69,17 @@ cargo run --release -- --browser firefox --workspace "C:\path\to\your\project"
 | ----------------------------------- | --------------------------------------------------------------------------- |
 | `--port <PORT>`                     | Local Web UI port (default `3141`)                                          |
 | `-w, --workspace <DIR>`             | Initial workspace root directory (defaults to recent workspace or scratch)  |
-| `--headed`                          | Start browser visibly instead of headless                                   |
+| `--headed`                          | Launch Firefox visibly on startup instead of headless                       |
 | `--headless`                        | Explicitly force headless mode on startup                                   |
-| `--browser <ENGINE>`                | Browser engine to use (`chrome` or `firefox`)                               |
-| `--chrome <PATH>` / `--browser-path`| Custom path to Chrome/Edge/Firefox executable                               |
-| `--profile-dir <DIR>`               | Custom persistent browser profile directory                                 |
+| `--firefox <PATH>` (`--browser-path`)| Custom path to Firefox executable                                          |
+| `--profile-dir <DIR>` (`--firefox-profile`)| Custom persistent Firefox profile directory                          |
 | `--account <NAME>`                  | Named Google account profile slot (`default` or isolated `accounts/<name>`) |
 | `--safe-auto`                       | Default to Safe Auto mode (confirm non-allowlisted shell commands)          |
 | `--turbo`                           | Default to Turbo mode (allow working outside the workspace sandbox)         |
 | `--dangerous`                       | Default to Dangerous mode (bypass safety prompts and sandbox limits)        |
-| `--app`                             | Open the local Web UI in a standalone `--app` window                        |
+| `--app`                             | Open the local Web UI in your default browser on startup                    |
 | `--gemini-url <URL>`                | Custom target URL (default `https://gemini.google.com/app`)                 |
-| `--no-browser`                      | Start the local server without auto-spawning a browser                      |
+| `--no-browser`                      | Start the local server without auto-spawning Firefox                        |
 | `--allow-self-edit`                 | Explicitly unlock mutating edits inside the `gemini-harness` repo itself    |
 
 ## Updating `gemini.google.com` Selectors
@@ -93,4 +92,4 @@ DOM selectors live in [`selectors.json`](selectors.json) (and can also be overri
 cargo test --all-targets
 ```
 
-Includes 25 tests across `src/*`, `tests/unit_tests.rs`, and `tests/mock_gemini_e2e.rs` covering workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, live Gemini Usage Limits parsing, Google account identity caching, parallel batching prompts, secondary-tab `invoke_subagent` protocol, tool parsing & safety hardening, `@file` auto-attach & FTS5 session/knowledge search, Discord-Antigravity-MCP Connect-RPC callbacks, Firefox WebDriver BiDi mock sessions, localhost server security, and a full headless-Chrome CDP end-to-end agent loop. See [`docs/v0.4-plan.md`](docs/v0.4-plan.md) for the full v0.4 roadmap.
+Includes 27 tests across `src/*`, `tests/unit_tests.rs`, and `tests/mock_gemini_e2e.rs` covering workspace self-repo fingerprinting, `AGENTS.md` frontmatter merging, live Gemini Usage Limits parsing, Google account identity caching, parallel batching prompts, secondary-tab `invoke_subagent` protocol, tool parsing & safety hardening, `@file` auto-attach & FTS5 session/knowledge search, Discord-Antigravity-MCP Connect-RPC callbacks, Firefox `.xpi` packaging, CSP-safe `bridge_call` RPC, late extension auto-attach, and localhost server security. See [`docs/v0.4-plan.md`](docs/v0.4-plan.md) for the full v0.4 roadmap.

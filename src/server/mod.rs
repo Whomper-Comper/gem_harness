@@ -43,6 +43,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/ws", get(ws_handler))
+        .route("/ws/firefox-bridge", get(firefox_bridge_ws_handler))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/state", get(get_state))
@@ -276,6 +277,69 @@ async fn auth_login(
     resp.headers_mut()
         .insert(header::SET_COOKIE, session_cookie_header(&state.auth_token));
     resp
+}
+
+async fn firefox_bridge_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if !validate_host(&headers, state.config.port) {
+        return (StatusCode::FORBIDDEN, "Forbidden Firefox bridge host").into_response();
+    }
+    let token_ok = params
+        .get("token")
+        .is_some_and(|tok| constant_time_eq(tok.trim(), &state.auth_token));
+    if !token_ok {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized Firefox bridge").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_firefox_bridge_ws(socket, state))
+}
+
+async fn handle_firefox_bridge_ws(socket: WebSocket, state: AppState) {
+    let hub = state.browser.ext_hub();
+    let (mut sink, mut stream) = socket.split();
+    let (mut rx, pending, closed) = hub.register_connection().await;
+    tracing::info!("Firefox WebExtension bridge connected");
+
+    {
+        let state_conn = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let snap = state_conn.browser.on_extension_connected().await;
+            state_conn
+                .orchestrator
+                .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+        });
+    }
+
+    let writer = tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if sink.send(Message::Text(payload.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = stream.next().await {
+        match msg {
+            Message::Text(txt) => {
+                crate::browser::firefox_ext::FirefoxExtHub::handle_incoming_message(&pending, &txt)
+                    .await;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    writer.abort();
+    hub.mark_disconnected(&pending, &closed).await;
+    let snap = state.browser.on_extension_disconnected().await;
+    state
+        .orchestrator
+        .emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+    tracing::info!("Firefox WebExtension bridge disconnected");
 }
 
 async fn ws_handler(

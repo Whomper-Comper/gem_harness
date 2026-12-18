@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -37,6 +38,8 @@ pub struct MessageRecord {
     pub created_at: String,
     #[serde(default)]
     pub thoughts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,8 +70,7 @@ pub struct KnowledgeItemRecord {
 }
 
 const SESSION_COLS: &str = "id, title, workspace_root, gemini_chat_url, turn_count, created_at, updated_at, model_name, reasoning_level";
-const MESSAGE_COLS: &str =
-    "id, session_id, role, content, internal, attachments_json, created_at, thoughts";
+const MESSAGE_COLS: &str = "id, session_id, role, content, internal, attachments_json, created_at, thoughts, external_hash";
 const KNOWLEDGE_COLS: &str = "id, title, kind, content, tags, pinned, created_at, updated_at";
 
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -95,7 +97,25 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
         attachments_json: row.get(5)?,
         created_at: row.get(6)?,
         thoughts: row.get(7)?,
+        external_hash: row.get(8)?,
     })
+}
+
+/// Deterministic content hash for order-aware deduplication during Gemini Web chat sync.
+pub fn compute_message_hash(role: &str, content: &str) -> String {
+    let norm_role = role.trim().to_ascii_lowercase();
+    let norm_content = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hasher = Sha256::new();
+    hasher.update(norm_role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(norm_content.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 fn map_knowledge_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeItemRecord> {
@@ -305,6 +325,11 @@ impl Store {
         add_column_if_missing(&conn, "sessions", "model_name", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "reasoning_level", "TEXT")?;
         add_column_if_missing(&conn, "messages", "thoughts", "TEXT")?;
+        add_column_if_missing(&conn, "messages", "external_hash", "TEXT")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_session_ext_hash ON messages(session_id, external_hash)",
+            [],
+        )?;
 
         // Build 3: FTS5 full-text index over messages
         conn.execute_batch(
@@ -524,6 +549,33 @@ impl Store {
         attachments_json: Option<String>,
         thoughts: Option<String>,
     ) -> Result<MessageRecord> {
+        let hash = if internal {
+            None
+        } else {
+            Some(compute_message_hash(role, content))
+        };
+        self.add_message_with_hash(
+            session_id,
+            role,
+            content,
+            internal,
+            attachments_json,
+            thoughts,
+            hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message_with_hash(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        internal: bool,
+        attachments_json: Option<String>,
+        thoughts: Option<String>,
+        external_hash: Option<String>,
+    ) -> Result<MessageRecord> {
         let now = Utc::now().to_rfc3339();
         let rec = MessageRecord {
             id: Uuid::new_v4().to_string(),
@@ -534,11 +586,12 @@ impl Store {
             attachments_json,
             created_at: now.clone(),
             thoughts: thoughts.filter(|t| !t.trim().is_empty()),
+            external_hash,
         };
         let conn = self.conn.lock().expect("store lock poisoned");
         conn.execute(
-            "INSERT INTO messages (id, session_id, role, content, internal, attachments_json, created_at, thoughts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (id, session_id, role, content, internal, attachments_json, created_at, thoughts, external_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 rec.id,
                 rec.session_id,
@@ -547,7 +600,8 @@ impl Store {
                 if rec.internal { 1 } else { 0 },
                 rec.attachments_json,
                 rec.created_at,
-                rec.thoughts
+                rec.thoughts,
+                rec.external_hash
             ],
         )?;
         conn.execute(

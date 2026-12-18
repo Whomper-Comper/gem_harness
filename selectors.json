@@ -7,15 +7,23 @@
   ],
   "send_button": [
     "button[aria-label='Send message']",
+    "button[aria-label='Enviar mensagem']",
     "button.send-button",
     "button[aria-label*='Send' i]:not([disabled])",
-    "button[data-test-id='send-button']"
+    "button[aria-label*='Enviar' i]:not([disabled])",
+    ".send-button-container button:not([disabled])",
+    "button[type='submit']:not([disabled])",
+    "button[data-test-id='send-button']",
+    "button[aria-label*='Send' i]",
+    "button[aria-label*='Enviar' i]"
   ],
   "stop_button": [
     "button[aria-label='Stop response']",
     "button[aria-label='Stop generating']",
     "button[aria-label*='Stop response' i]",
     "button[aria-label*='Stop generating' i]",
+    "button[aria-label*='Parar' i]",
+    "button[aria-label*='Stop' i]",
     "button.stop-button",
     "button[data-test-id='stop-button']"
   ],
@@ -37,7 +45,12 @@
   ],
   "upload_pending_indicator": [
     "mat-progress-spinner",
+    "mat-spinner",
+    "[role='progressbar']",
+    "[aria-busy='true']",
     "[aria-label*='Uploading' i]",
+    "[aria-label*='Carregando' i]",
+    "[aria-label*='Enviando' i]",
     ".upload-progress",
     "[data-upload-status='pending']"
   ],
@@ -45,6 +58,12 @@
     ".mat-mdc-snack-bar-label",
     "[role='alert']",
     ".upload-error"
+  ],
+  "user_query": [
+    "user-query",
+    ".user-query-container",
+    "[data-test-id='user-query']",
+    "div.query-content"
   ],
   "model_response": [
     "model-response",

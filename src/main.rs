@@ -32,7 +32,7 @@ struct Cli {
     #[arg(short, long)]
     workspace: Option<PathBuf>,
 
-    /// Launch Chrome visibly on startup instead of headless
+    /// Launch Firefox visibly on startup instead of headless
     #[arg(long)]
     headed: bool,
 
@@ -40,16 +40,12 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
-    /// Browser engine to use (chrome or firefox)
-    #[arg(long)]
-    browser: Option<String>,
+    /// Path to Firefox executable
+    #[arg(long, alias = "browser-path", alias = "chrome")]
+    firefox: Option<PathBuf>,
 
-    /// Path to Chrome/Edge/Firefox executable
-    #[arg(long, alias = "browser-path")]
-    chrome: Option<PathBuf>,
-
-    /// Custom Chrome persistent user-data-dir
-    #[arg(long)]
+    /// Custom Firefox profile directory (uses a real Firefox profile without bot/WebDriver flags)
+    #[arg(long, alias = "firefox-profile")]
     profile_dir: Option<PathBuf>,
 
     /// Named Google account profile slot (e.g. default, work, personal)
@@ -68,7 +64,7 @@ struct Cli {
     #[arg(long)]
     dangerous: bool,
 
-    /// Launch the Antigravity Web UI in a standalone Chrome --app window
+    /// Open the Antigravity Web UI in a Firefox window on startup
     #[arg(long)]
     app: bool,
 
@@ -76,7 +72,7 @@ struct Cli {
     #[arg(long)]
     gemini_url: Option<String>,
 
-    /// Start server without immediately spawning Chrome
+    /// Start server without immediately spawning Firefox
     #[arg(long)]
     no_browser: bool,
 
@@ -113,12 +109,12 @@ async fn main() -> Result<()> {
     };
 
     let explicit_workspace = cli.workspace.is_some();
-    let cli_browser_path = cli.chrome.clone();
+    let cli_browser_path = cli.firefox.clone();
     let mut config = HarnessConfig::load_with_overrides(
         cli.workspace,
         cli.port,
         headless_override,
-        cli.chrome,
+        cli.firefox,
         cli.profile_dir,
         cli.account,
         safety_override,
@@ -127,11 +123,6 @@ async fn main() -> Result<()> {
         cli.no_browser,
         cli.allow_self_edit,
     )?;
-    if let Some(ref b) = cli.browser
-        && let Some(engine) = gemini_harness::config::BrowserEngine::parse_str(b)
-    {
-        config.browser_engine = engine;
-    }
     config.ensure_dirs()?;
     let swept = sweep_stale_tmp_payloads(&config.data_dir, Duration::from_secs(600));
     if swept > 0 {
@@ -194,20 +185,12 @@ async fn main() -> Result<()> {
         None => store.create_session("New Agent Chat", &ws_display)?,
     };
 
-    let browser_binary = if config.browser_engine == gemini_harness::config::BrowserEngine::Firefox
-    {
-        cli_browser_path
-            .or_else(|| config.firefox_path.clone())
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"))
-    } else {
-        config.chrome_path.clone().unwrap_or_else(|| {
-            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
-        })
-    };
-    let chrome_path = config
-        .chrome_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+    let firefox_path = cli_browser_path
+        .or_else(|| config.firefox_path.clone())
+        .or_else(gemini_harness::config::detect_firefox_path)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Firefox Nightly\firefox.exe"));
+    tracing::info!("Using Firefox binary: {}", firefox_path.display());
+    let browser_binary = firefox_path.clone();
     let selectors = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir);
     let browser = BrowserManager::new(
         browser_binary,
@@ -249,31 +232,6 @@ async fn main() -> Result<()> {
 
     // Per-launch 256-bit random session token protecting 127.0.0.1 API & WebSocket
     let auth_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-
-    // Start Chrome in background so UI loads immediately
-    if !config.no_browser_autostart {
-        let b_start = browser.clone();
-        let o_start = orchestrator.clone();
-        let headless = config.headless;
-        let initial_url = initial_session.gemini_chat_url.clone();
-        tokio::spawn(async move {
-            match b_start.start(headless, initial_url).await {
-                Ok(snap) => {
-                    tracing::info!(
-                        "Chrome connected (headless={}, status={:?})",
-                        snap.headless,
-                        snap.status
-                    );
-                    o_start.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-                }
-                Err(e) => {
-                    tracing::warn!("Initial browser startup issue: {e}");
-                    let snap = b_start.snapshot().await;
-                    o_start.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-                }
-            }
-        });
-    }
 
     // Background health monitor (detects login completion / session expiry / Google account identity)
     {
@@ -356,8 +314,15 @@ async fn main() -> Result<()> {
         );
         config.port = resolved_port;
     }
-    let port = config.port;
+
+    let listener = TcpListener::bind(("127.0.0.1", config.port))
+        .await
+        .with_context(|| format!("Failed to bind 127.0.0.1:{}", config.port))?;
+    let port = listener.local_addr()?.port();
+    config.port = port;
     let ui_url = format!("http://127.0.0.1:{port}/?token={auth_token}");
+
+    browser.set_bridge_endpoint(port, auth_token.clone()).await;
 
     if config.discord_bridge.enabled {
         let bridge_cfg = config.discord_bridge.clone();
@@ -390,14 +355,11 @@ async fn main() -> Result<()> {
         config: Arc::new(config.clone()),
         store,
         browser: browser.clone(),
-        orchestrator,
+        orchestrator: orchestrator.clone(),
         auth_token: Arc::new(auth_token.clone()),
     };
 
     let router = build_router(state);
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("Failed to bind 127.0.0.1:{port}"))?;
 
     println!("================================================================");
     println!("  Antigravity Gemini Harness running");
@@ -409,16 +371,41 @@ async fn main() -> Result<()> {
     println!("  Auth Token: {auth_token}");
     println!("================================================================");
 
+    // Spawn Firefox after the localhost TcpListener is bound so /ws/firefox-bridge is already listening.
+    if !config.no_browser_autostart {
+        let b_start = browser.clone();
+        let o_start = orchestrator.clone();
+        let headless = config.headless;
+        let initial_url = initial_session.gemini_chat_url.clone();
+        tokio::spawn(async move {
+            match b_start.start(headless, initial_url).await {
+                Ok(snap) => {
+                    tracing::info!(
+                        "Firefox startup snapshot (headless={}, status={:?})",
+                        snap.headless,
+                        snap.status
+                    );
+                    o_start.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                }
+                Err(e) => {
+                    tracing::warn!("Initial browser startup issue: {e}");
+                    let snap = b_start.snapshot().await;
+                    o_start.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                }
+            }
+        });
+    }
+
     if config.open_app_window
-        && let Err(e) = launch_app_window(&chrome_path, &ui_url, &config.data_dir)
+        && let Err(e) = launch_app_window(&ui_url)
     {
-        tracing::warn!("Could not launch standalone app window: {e}");
+        tracing::warn!("Could not open Web UI in default browser: {e}");
     }
 
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("Shutting down gemini-harness and closing Chrome...");
+            tracing::info!("Shutting down gemini-harness and closing Firefox...");
             browser.stop().await;
         })
         .await?;

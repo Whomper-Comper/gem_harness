@@ -24,22 +24,17 @@ pub enum SafetyMode {
 #[serde(rename_all = "snake_case")]
 pub enum BrowserEngine {
     #[default]
-    Chrome,
     Firefox,
 }
 
 impl BrowserEngine {
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Chrome => "chrome",
-            Self::Firefox => "firefox",
-        }
+        "firefox"
     }
 
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "chrome" | "chromium" | "edge" | "cdp" => Some(Self::Chrome),
-            "firefox" | "gecko" | "bidi" => Some(Self::Firefox),
+            "firefox" | "gecko" => Some(Self::Firefox),
             _ => None,
         }
     }
@@ -90,7 +85,7 @@ impl Default for HarnessConfig {
         Self {
             port: 3141,
             workspace_root: cwd,
-            chrome_path: detect_browser_path(),
+            chrome_path: None,
             profile_dir: None,
             data_dir,
             selectors_path: None,
@@ -108,7 +103,7 @@ impl Default for HarnessConfig {
             allow_self_edit: false,
             max_instruction_chars: 24_000,
             default_reasoning: "medium".to_string(),
-            browser_engine: BrowserEngine::Chrome,
+            browser_engine: BrowserEngine::Firefox,
             firefox_path: detect_firefox_path(),
             firefox_container_mode: FirefoxContainerMode::PersistentContainer,
             discord_bridge: crate::integrations::discord_bridge::DiscordBridgeConfig::default(),
@@ -198,8 +193,8 @@ impl HarnessConfig {
         if let Some(headless) = headless_override {
             cfg.headless = headless;
         }
-        if let Some(chrome) = chrome_override {
-            cfg.chrome_path = Some(chrome);
+        if let Some(firefox) = chrome_override {
+            cfg.firefox_path = Some(firefox);
         }
         if let Some(profile) = profile_override {
             cfg.profile_dir = Some(profile);
@@ -232,8 +227,8 @@ impl HarnessConfig {
             cfg.allow_self_edit = true;
         }
 
-        if cfg.chrome_path.is_none() {
-            cfg.chrome_path = detect_browser_path();
+        if cfg.firefox_path.is_none() {
+            cfg.firefox_path = detect_firefox_path();
         }
 
         // Canonicalize workspace root if possible
@@ -317,22 +312,7 @@ impl HarnessConfig {
     }
 
     fn browser_profile_key(&self) -> String {
-        if self.browser_engine == BrowserEngine::Firefox {
-            return "firefox-profile".to_string();
-        }
-        match self.chrome_path.as_ref() {
-            Some(p) => {
-                let lower = p.to_string_lossy().to_ascii_lowercase();
-                if lower.contains("msedge") {
-                    "edge-profile".to_string()
-                } else if lower.contains("chrome") {
-                    "chrome-profile".to_string()
-                } else {
-                    format!("browser-{}", fnv1a_hex(lower.as_bytes()))
-                }
-            }
-            None => "chrome-profile".to_string(),
-        }
+        "firefox-profile".to_string()
     }
 
     pub fn active_account_name(&self) -> String {
@@ -511,11 +491,32 @@ pub fn detect_firefox_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let mut candidates: Vec<PathBuf> = vec![
-            PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
-            PathBuf::from(r"C:\Program Files\Firefox Developer Edition\firefox.exe"),
             PathBuf::from(r"C:\Program Files\Firefox Nightly\firefox.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Firefox Nightly\firefox.exe"),
         ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Firefox Nightly")
+                    .join("firefox.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Firefox Developer Edition\firefox.exe",
+        ));
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Firefox Developer Edition")
+                    .join("firefox.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+        ));
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(
                 PathBuf::from(&local)
@@ -534,9 +535,9 @@ pub fn detect_firefox_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let candidates = [
-            "/Applications/Firefox.app/Contents/MacOS/firefox",
-            "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
             "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+            "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+            "/Applications/Firefox.app/Contents/MacOS/firefox",
         ];
         for c in candidates {
             let p = PathBuf::from(c);
@@ -550,6 +551,8 @@ pub fn detect_firefox_path() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let candidates = [
+            "/usr/bin/firefox-nightly",
+            "/usr/bin/firefox-developer-edition",
             "/usr/bin/firefox",
             "/usr/bin/firefox-esr",
             "/snap/bin/firefox",

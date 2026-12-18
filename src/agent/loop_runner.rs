@@ -1015,7 +1015,13 @@ impl AgentOrchestrator {
                 } else {
                     session_short
                 };
-                let file_name = format!("turn_{short_id}_{auto_turn}.md");
+                let nonce: String = uuid::Uuid::new_v4()
+                    .simple()
+                    .to_string()
+                    .chars()
+                    .take(6)
+                    .collect();
+                let file_name = format!("turn_{short_id}_{auto_turn}_{nonce}.md");
                 let temp_path = tmp_dir.join(&file_name);
 
                 let mut temp_guard = if std::fs::create_dir_all(&tmp_dir).is_ok()
