@@ -172,6 +172,17 @@
             <span id="streaming-preview" class="streaming-preview truncate mono"></span>
           </div>
 
+          <div id="turn-recovery-bar" class="alert-banner hidden" role="status" aria-live="polite">
+            <div class="alert-text">
+              <strong id="turn-recovery-title">Turn Stalled</strong>
+              <span id="turn-recovery-msg"></span>
+            </div>
+            <div class="alert-actions">
+              <button type="button" id="force-collect-btn" class="flat-btn flat-btn-xs flat-btn-primary">Force Collect</button>
+              <button type="button" id="retry-turn-btn" class="flat-btn flat-btn-xs">Retry Turn</button>
+            </div>
+          </div>
+
           <!-- Antigravity-style "N files changed +X -Y >   [Review]" bar -->
           <div id="files-changed-bar" class="files-changed-bar hidden">
             <button type="button" id="files-changed-trigger" class="files-changed-left">

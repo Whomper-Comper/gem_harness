@@ -85,6 +85,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent/queue", get(list_queue).delete(clear_queue))
         .route("/api/agent/queue/{id}", delete(remove_queued_message))
         .route("/api/agent/stop", post(stop_agent))
+        .route("/api/agent/force-collect", post(force_collect_agent))
+        .route("/api/agent/retry", post(retry_agent_turn))
         .route("/api/agent/approve/{call_id}", post(approve_tool_call))
         .route("/api/agent/answer/{call_id}", post(answer_user_question))
         .route("/api/agent/safety-mode", post(set_safety_mode))
@@ -989,6 +991,29 @@ async fn stop_agent(State(state): State<AppState>, headers: HeaderMap) -> Respon
     match state.orchestrator.stop().await {
         Ok(()) => axum::Json(serde_json::json!({ "stopped": true })).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn force_collect_agent(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.orchestrator.force_collect_latest().await {
+        Ok(msg) => axum::Json(serde_json::json!({ "collected": msg.is_some(), "message": msg }))
+            .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn retry_agent_turn(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_api(&state, &headers) {
+        return r;
+    }
+    match state.orchestrator.retry_last_prompt().await {
+        Ok(queued) => {
+            axum::Json(serde_json::json!({ "retrying": true, "queued": queued })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 

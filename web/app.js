@@ -97,6 +97,11 @@ const els = {
   streamingBar: document.getElementById("streaming-bar"),
   streamingLabel: document.getElementById("streaming-label"),
   streamingPreview: document.getElementById("streaming-preview"),
+  turnRecoveryBar: document.getElementById("turn-recovery-bar"),
+  turnRecoveryTitle: document.getElementById("turn-recovery-title"),
+  turnRecoveryMsg: document.getElementById("turn-recovery-msg"),
+  forceCollectBtn: document.getElementById("force-collect-btn"),
+  retryTurnBtn: document.getElementById("retry-turn-btn"),
   filesChangedBar: document.getElementById("files-changed-bar"),
   filesChangedTrigger: document.getElementById("files-changed-trigger"),
   filesChangedCount: document.getElementById("files-changed-count"),
@@ -1671,15 +1676,27 @@ function safeRender(name, fn) {
 function syncAgentActivityBar() {
   if (!state.agent) return;
   const st = state.agent.state;
+  const detail = String(state.agent.detail || "");
+  const isStalledOrErr = st === "error" || /stalled|timed out|empty response/i.test(detail);
   if (st === "waiting_for_gemini" || st === "auto_replying") {
     els.streamingBar.classList.remove("hidden");
     if (!els.streamingPreview.textContent) {
       els.streamingLabel.textContent = st === "auto_replying" ? "Submitting tool output…" : "Thinking…";
     }
+    els.turnRecoveryBar?.classList.add("hidden");
   } else if (st === "idle" || st === "paused" || st === "error") {
     els.streamingBar.classList.add("hidden");
     els.streamingPreview.textContent = "";
     hideLiveThoughtCard();
+    if (els.turnRecoveryBar) {
+      if (isStalledOrErr) {
+        els.turnRecoveryTitle.textContent = /stalled|timed out/i.test(detail) ? "Turn Stalled" : "Turn Failed";
+        els.turnRecoveryMsg.textContent = detail || "Try Force Collect or Retry Turn.";
+        els.turnRecoveryBar.classList.remove("hidden");
+      } else {
+        els.turnRecoveryBar.classList.add("hidden");
+      }
+    }
   }
 }
 
@@ -3046,6 +3063,26 @@ els.stopAgentBtn.addEventListener("click", async () => {
     await api("/api/agent/stop", { method: "POST" });
   } catch (err) {
     showToast(err.message, "error");
+  }
+});
+
+els.forceCollectBtn?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/agent/force-collect", { method: "POST" });
+    showToast(res.collected ? "Collected reply from Gemini tab." : "No reply found to collect.", "info");
+    els.turnRecoveryBar?.classList.add("hidden");
+  } catch (err) {
+    showToast(`Force collect failed: ${err.message}`, "error");
+  }
+});
+
+els.retryTurnBtn?.addEventListener("click", async () => {
+  try {
+    els.turnRecoveryBar?.classList.add("hidden");
+    await api("/api/agent/retry", { method: "POST" });
+    showToast("Retrying last turn…", "info");
+  } catch (err) {
+    showToast(`Retry failed: ${err.message}`, "error");
   }
 });
 

@@ -242,31 +242,84 @@ pub fn parse_response(raw: &str) -> ParsedResponse {
         let trimmed = lines[i].trim_start();
         if let Some((fence_len, lang)) = parse_fence_open(trimmed) {
             let block_start = i;
-            let mut body_lines: Vec<&str> = Vec::new();
-            i += 1;
-            let mut closed = false;
-            while i < lines.len() {
-                if is_fence_close(lines[i].trim_start(), fence_len) {
-                    closed = true;
-                    i += 1;
-                    break;
-                }
-                body_lines.push(lines[i]);
-                i += 1;
-            }
-            let body = body_lines.join("\n");
             let lang_lower = lang.to_ascii_lowercase();
             let is_explicit = lang_lower == "antigravity-tool" || lang_lower == "antigravity_tool";
-            // Gemini renders unrecognized fence languages (such as `antigravity-tool`) under
-            // generic or localized UI labels like `Snippet`, `Code`, `Plain`, `Trecho`, etc.
-            // Allow strict JSON tool-call fallback on any fence that is not a doc/diff block.
             let is_fallback_candidate = !matches!(
                 lang_lower.as_str(),
                 "md" | "markdown" | "diff" | "patch" | "html" | "xml"
             );
+            let json_aware = is_explicit
+                || (is_fallback_candidate
+                    && lines
+                        .get(i + 1)
+                        .map(|l| l.trim_start())
+                        .is_some_and(|l| l.starts_with('{') || l.starts_with('[')));
+
+            let (body_lines, closed, next_i) = if json_aware {
+                scan_json_aware_fence(&lines, i + 1, fence_len, is_explicit)
+            } else {
+                let mut buf = Vec::new();
+                let mut j = i + 1;
+                let mut was_closed = false;
+                while j < lines.len() {
+                    if is_fence_close(lines[j].trim_start(), fence_len) {
+                        was_closed = true;
+                        j += 1;
+                        break;
+                    }
+                    buf.push(lines[j]);
+                    j += 1;
+                }
+                (buf, was_closed, j)
+            };
+            i = next_i;
+            let body = body_lines.join("\n");
 
             if is_explicit {
-                parse_tool_block(&body, true, &mut tool_calls, &mut parse_errors);
+                if !closed {
+                    let before_calls = tool_calls.len();
+                    let before_errs = parse_errors.len();
+                    let (recovered_prose, used_body) = split_interleaved_json_and_prose(&body);
+                    if !used_body.trim().is_empty() {
+                        parse_tool_block(&used_body, true, &mut tool_calls, &mut parse_errors);
+                    }
+                    if let Some(extra_prose) = recovered_prose
+                        && !extra_prose.trim().is_empty()
+                    {
+                        prose_lines.push(extra_prose);
+                    }
+                    if tool_calls.len() == before_calls && parse_errors.len() == before_errs {
+                        parse_errors.push(
+                            "Unclosed or truncated ```antigravity-tool block without valid JSON tool call"
+                                .to_string(),
+                        );
+                    } else if tool_calls.len() == before_calls
+                        && parse_errors.len() > before_errs
+                        && let Some(last) = parse_errors.last_mut()
+                    {
+                        *last = format!("Unclosed or truncated antigravity-tool fence: {last}");
+                    }
+                } else {
+                    let before_calls = tool_calls.len();
+                    let before_errs = parse_errors.len();
+                    parse_tool_block(&body, true, &mut tool_calls, &mut parse_errors);
+                    if tool_calls.len() == before_calls && parse_errors.len() > before_errs {
+                        let (recovered_prose, used_body) = split_interleaved_json_and_prose(&body);
+                        if recovered_prose.is_some() && !used_body.trim().is_empty() {
+                            let mut retry_calls = Vec::new();
+                            let mut retry_errs = Vec::new();
+                            parse_tool_block(&used_body, true, &mut retry_calls, &mut retry_errs);
+                            if !retry_calls.is_empty() {
+                                parse_errors.truncate(before_errs);
+                                tool_calls.extend(retry_calls);
+                                parse_errors.extend(retry_errs);
+                                if let Some(extra) = recovered_prose {
+                                    prose_lines.push(extra);
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -358,6 +411,137 @@ fn is_fence_close(trimmed_line: &str, open_len: usize) -> bool {
         count += 1;
     }
     count >= open_len && trimmed_line[count..].trim().is_empty()
+}
+
+/// Tracks JSON string and brace/bracket state across lines so triple backticks
+/// inside JSON string literals (e.g. `write_file` writing Markdown code blocks)
+/// do not prematurely close an outer `antigravity-tool` fence.
+fn scan_json_aware_fence<'a>(
+    lines: &[&'a str],
+    start_idx: usize,
+    fence_len: usize,
+    is_explicit: bool,
+) -> (Vec<&'a str>, bool, usize) {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: i32 = 0;
+    let mut saw_json_token = false;
+    let mut fallback_close_idx: Option<usize> = None;
+    let mut j = start_idx;
+
+    while j < lines.len() {
+        let line = lines[j];
+        let trimmed = line.trim_start();
+
+        if is_fence_close(trimmed, fence_len) {
+            if !saw_json_token || (!in_string && depth == 0) {
+                return (lines[start_idx..j].to_vec(), true, j + 1);
+            }
+            if fallback_close_idx.is_none() {
+                fallback_close_idx = Some(j);
+            }
+        }
+
+        // If a brand new explicit tool fence begins before closing the previous one,
+        // treat the prior fence as truncated/unclosed instead of swallowing the next tool.
+        if is_explicit
+            && j > start_idx
+            && let Some((_, next_lang)) = parse_fence_open(trimmed)
+            && matches!(
+                next_lang.to_ascii_lowercase().as_str(),
+                "antigravity-tool" | "antigravity_tool"
+            )
+            && !in_string
+        {
+            return (lines[start_idx..j].to_vec(), false, j);
+        }
+
+        update_json_scan_state(
+            line,
+            &mut in_string,
+            &mut escaped,
+            &mut depth,
+            &mut saw_json_token,
+        );
+        j += 1;
+    }
+
+    if let Some(close_idx) = fallback_close_idx {
+        // We reached EOF without balancing JSON after an earlier fence line;
+        // check if the slice up to the first candidate fence parses cleanly.
+        let candidate = lines[start_idx..close_idx].join("\n");
+        let mut tmp_calls = Vec::new();
+        let mut tmp_errs = Vec::new();
+        parse_tool_block(&candidate, false, &mut tmp_calls, &mut tmp_errs);
+        if !tmp_calls.is_empty() {
+            return (lines[start_idx..close_idx].to_vec(), true, close_idx + 1);
+        }
+    }
+
+    (lines[start_idx..].to_vec(), false, lines.len())
+}
+
+fn update_json_scan_state(
+    line: &str,
+    in_string: &mut bool,
+    escaped: &mut bool,
+    depth: &mut i32,
+    saw_json_token: &mut bool,
+) {
+    for c in line.chars() {
+        if *in_string {
+            if *escaped {
+                *escaped = false;
+            } else if c == '\\' {
+                *escaped = true;
+            } else if c == '"' {
+                *in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                *in_string = true;
+            }
+            '{' | '[' => {
+                *saw_json_token = true;
+                *depth += 1;
+            }
+            '}' | ']' if *depth > 0 => {
+                *depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    // Reset escape flag at newline if dangling
+    if *in_string {
+        *escaped = false;
+    }
+}
+
+/// Attempts to split a leading balanced JSON object/array (or NDJSON stream) from
+/// trailing prose inside an explicit fence that was unclosed or interleaved with text.
+fn split_interleaved_json_and_prose(body: &str) -> (Option<String>, String) {
+    let trimmed = body.trim_start();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return (None, body.to_string());
+    }
+    let repaired = repair_json(trimmed);
+    let mut deserializer = serde_json::Deserializer::from_str(&repaired).into_iter::<Value>();
+    let mut last_end = 0usize;
+    let mut parsed_any = false;
+    while let Some(Ok(_)) = deserializer.next() {
+        parsed_any = true;
+        last_end = deserializer.byte_offset();
+    }
+    if parsed_any && last_end > 0 && last_end < repaired.len() {
+        let json_part = repaired[..last_end].to_string();
+        let rest = repaired[last_end..].trim().to_string();
+        if !rest.is_empty() {
+            return (Some(rest), json_part);
+        }
+    }
+    (None, body.to_string())
 }
 
 fn looks_like_tool_json(body: &str) -> bool {

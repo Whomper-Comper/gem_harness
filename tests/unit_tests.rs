@@ -1201,3 +1201,40 @@ fn url_chat_id_and_orphan_tool_cleanup_work() {
     assert_eq!(status_of("tc_run"), "failed");
     assert_eq!(status_of("tc_ok"), "succeeded");
 }
+
+#[test]
+fn p0_parser_handles_nested_triple_backticks_and_unclosed_fences() {
+    let fence = "```";
+    let raw = format!(
+        "Here is your guide.\n{fence}antigravity-tool\n{{\"tool\": \"write_file\", \"path\": \"notes.md\", \"content\": \"# Demo\n{fence}rust\nfn main() {{}}\n{fence}\n\"}}\n{fence}\nDone."
+    );
+    let parsed = parse_response(&raw);
+    assert!(
+        parsed.parse_errors.is_empty(),
+        "errs: {:?}",
+        parsed.parse_errors
+    );
+    assert_eq!(parsed.tool_calls.len(), 1);
+    match &parsed.tool_calls[0].kind {
+        ToolKind::WriteFile { path, content, .. } => {
+            assert_eq!(path, "notes.md");
+            assert!(content.contains(&format!("{fence}rust")));
+            assert!(content.contains("fn main() {}"));
+        }
+        other => panic!("Expected WriteFile, got {other:?}"),
+    }
+    assert!(parsed.prose.contains("Here is your guide."));
+    assert!(parsed.prose.contains("Done."));
+
+    let unclosed =
+        format!("{fence}antigravity-tool\n{{\"tool\": \"git_status\", \"path\": \".\"}}\nAll set!");
+    let parsed_unclosed = parse_response(&unclosed);
+    assert_eq!(parsed_unclosed.tool_calls.len(), 1);
+    assert!(parsed_unclosed.prose.contains("All set!"));
+
+    let truncated =
+        format!("{fence}antigravity-tool\n{{\"tool\": \"run_command\", \"command\": \"echo hi");
+    let parsed_trunc = parse_response(&truncated);
+    assert!(parsed_trunc.tool_calls.is_empty());
+    assert!(!parsed_trunc.parse_errors.is_empty());
+}

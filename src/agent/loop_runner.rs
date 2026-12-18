@@ -43,6 +43,72 @@ struct RuntimeState {
     pending_approvals: HashMap<String, PendingEntry>,
     pending_questions: HashMap<String, PendingQuestionEntry>,
     queued_messages: VecDeque<QueuedMessage>,
+    last_prompt: Option<(String, String, Vec<String>)>,
+}
+
+/// Drop guard ensuring `RuntimeState::running` and `AgentState` reset cleanly
+/// on early return, cancellation, transport drop, or task panic.
+struct LoopExitGuard {
+    runtime: Arc<Mutex<RuntimeState>>,
+    events_tx: broadcast::Sender<ServerEvent>,
+    session_id: String,
+    max_auto_turns: usize,
+    disarmed: bool,
+}
+
+impl LoopExitGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+fn reset_stuck_runtime_state(
+    guard: &mut RuntimeState,
+    tx: &broadcast::Sender<ServerEvent>,
+    sid: String,
+    max_turns: usize,
+) {
+    guard.running = false;
+    guard.cancel_tx = None;
+    let stuck = matches!(
+        guard.state,
+        AgentState::WaitingForGemini
+            | AgentState::ExecutingTools
+            | AgentState::AwaitingApproval
+            | AgentState::AutoReplying
+    );
+    if stuck {
+        let detail = Some("Turn ended unexpectedly; composer unlocked.".to_string());
+        guard.state = AgentState::Error;
+        guard.detail = detail.clone();
+        let _ = tx.send(ServerEvent::AgentStateChanged {
+            session_id: sid,
+            state: AgentState::Error,
+            auto_turn: guard.auto_turn,
+            max_auto_turns: max_turns,
+            detail,
+        });
+    }
+}
+
+impl Drop for LoopExitGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let rt = self.runtime.clone();
+        let tx = self.events_tx.clone();
+        let sid = self.session_id.clone();
+        let max_turns = self.max_auto_turns;
+        if let Ok(mut guard) = rt.try_lock() {
+            reset_stuck_runtime_state(&mut guard, &tx, sid, max_turns);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut guard = rt.lock().await;
+                reset_stuck_runtime_state(&mut guard, &tx, sid, max_turns);
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +233,7 @@ impl AgentOrchestrator {
                 pending_approvals: HashMap::new(),
                 pending_questions: HashMap::new(),
                 queued_messages: VecDeque::new(),
+                last_prompt: None,
             })),
         }
     }
@@ -347,6 +414,71 @@ impl AgentOrchestrator {
         Ok(())
     }
 
+    /// Force-collects whatever reply is currently present on the active Gemini tab
+    /// and unlocks the agent state back to `Idle`.
+    pub async fn force_collect_latest(&self) -> Result<Option<crate::store::MessageRecord>> {
+        let extracted = self.browser.extract_latest_response().await?;
+        let sid = self.active_session_id().await;
+        let _ = self.stop().await;
+        let trimmed = extracted.text.trim().to_string();
+        let thoughts = extracted.thoughts.trim().to_string();
+        if trimmed.is_empty() && thoughts.is_empty() {
+            self.set_state(&sid, AgentState::Idle, 0, None).await;
+            return Ok(None);
+        }
+        let parsed = parse_response(&trimmed);
+        let content = if !parsed.prose.is_empty() {
+            parsed.prose
+        } else {
+            trimmed
+        };
+        let msg = self.store.add_message_with_thoughts(
+            &sid,
+            "assistant",
+            &content,
+            false,
+            None,
+            if thoughts.is_empty() {
+                None
+            } else {
+                Some(thoughts)
+            },
+        )?;
+        self.emit(ServerEvent::MessageAdded {
+            message: msg.clone(),
+        });
+        self.set_state(&sid, AgentState::Idle, 0, None).await;
+        Ok(Some(msg))
+    }
+
+    /// Re-runs the most recently submitted prompt on the active session.
+    pub async fn retry_last_prompt(&self) -> Result<Option<QueuedMessage>> {
+        let last = {
+            let rt = self.runtime.lock().await;
+            rt.last_prompt.clone()
+        };
+        let (sid, prompt, attachments) = match last {
+            Some(v) => v,
+            None => {
+                let sid = self.active_session_id().await;
+                let msgs = self.store.list_messages(&sid, false).unwrap_or_default();
+                let last_user = msgs
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .ok_or_else(|| anyhow!("No previous user prompt available to retry"))?;
+                (sid, last_user.content, Vec::new())
+            }
+        };
+        let _ = self.stop().await;
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.running = false;
+            rt.cancel_tx = None;
+        }
+        self.submit_prompt(sid, prompt, attachments).await
+    }
+
     pub async fn list_queue(&self, session_id: Option<&str>) -> Vec<QueuedMessage> {
         let rt = self.runtime.lock().await;
         let filter_sid = session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -457,6 +589,7 @@ impl AgentOrchestrator {
             rt.running = true;
             rt.auto_turn = 0;
             rt.cancel_tx = Some(tx);
+            rt.last_prompt = Some((session_id.clone(), prompt.clone(), attachment_ids.clone()));
             rx
         };
         let this = self.clone();
@@ -466,7 +599,16 @@ impl AgentOrchestrator {
             let mut current_attachments = attachment_ids;
             let mut current_cancel_rx = initial_cancel_rx;
 
+            let mut exit_guard = LoopExitGuard {
+                runtime: this.runtime.clone(),
+                events_tx: this.events_tx.clone(),
+                session_id: current_sid.clone(),
+                max_auto_turns: this.max_auto_turns,
+                disarmed: false,
+            };
+
             loop {
+                exit_guard.session_id = current_sid.clone();
                 let run_result = this
                     .execute_loop(
                         current_sid.clone(),
@@ -533,6 +675,7 @@ impl AgentOrchestrator {
                     current_attachments = next_item.attachment_ids;
                     current_cancel_rx = next_rx;
                 } else {
+                    exit_guard.disarm();
                     break;
                 }
             }
@@ -558,13 +701,23 @@ impl AgentOrchestrator {
             rt.running = true;
             rt.auto_turn = 0;
             rt.cancel_tx = Some(tx);
+            rt.last_prompt = Some((session_id.clone(), prompt.clone(), attachment_ids.clone()));
             rx
+        };
+
+        let mut exit_guard = LoopExitGuard {
+            runtime: self.runtime.clone(),
+            events_tx: self.events_tx.clone(),
+            session_id: session_id.clone(),
+            max_auto_turns: self.max_auto_turns,
+            disarmed: false,
         };
 
         let result = self
             .execute_loop(session_id, prompt, attachment_ids, cancel_rx)
             .await;
 
+        exit_guard.disarm();
         {
             let mut rt = self.runtime.lock().await;
             rt.running = false;
@@ -949,51 +1102,86 @@ impl AgentOrchestrator {
                 }
             };
 
-            // Stream thoughts + answer until completion
-            let this_for_stream = self.clone();
-            let sid_for_stream = session.id.clone();
-            let this_for_thought = self.clone();
-            let sid_for_thought = session.id.clone();
-            let turn_output = match self
-                .browser
-                .wait_for_response_full(
-                    prev_count,
-                    move |partial| {
-                        this_for_stream.emit(ServerEvent::StreamingDelta {
-                            session_id: sid_for_stream.clone(),
-                            text: partial,
-                        });
-                    },
-                    move |thought_partial| {
-                        this_for_thought.emit(ServerEvent::ThinkingDelta {
-                            session_id: sid_for_thought.clone(),
-                            thoughts: thought_partial,
-                        });
-                    },
-                    cancel_rx.clone(),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let snap = self.browser.snapshot().await;
-                    self.record_cooldown_if_rate_limited(&session, &snap);
-                    self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
-                    if *cancel_rx.borrow() {
-                        self.set_state(
-                            &session.id,
-                            AgentState::Paused,
-                            auto_turn,
-                            Some("Stopped by user".to_string()),
-                        )
-                        .await;
-                        return Ok(RunSummary {
-                            turns_executed: auto_turn,
-                            final_state: AgentState::Paused,
-                            final_prose,
-                        });
+            // Stream thoughts + answer until completion (with 1 automatic retry on transient CDP or empty reply)
+            let mut collect_attempt = 0u8;
+            let turn_output = loop {
+                let this_for_stream = self.clone();
+                let sid_for_stream = session.id.clone();
+                let this_for_thought = self.clone();
+                let sid_for_thought = session.id.clone();
+                let res = self
+                    .browser
+                    .wait_for_response_full(
+                        prev_count,
+                        move |partial| {
+                            this_for_stream.emit(ServerEvent::StreamingDelta {
+                                session_id: sid_for_stream.clone(),
+                                text: partial,
+                            });
+                        },
+                        move |thought_partial| {
+                            this_for_thought.emit(ServerEvent::ThinkingDelta {
+                                session_id: sid_for_thought.clone(),
+                                thoughts: thought_partial,
+                            });
+                        },
+                        cancel_rx.clone(),
+                    )
+                    .await;
+                match res {
+                    Ok(r) if !r.text.trim().is_empty() || !r.thoughts.trim().is_empty() => {
+                        break r;
                     }
-                    return Err(e);
+                    Ok(r) if collect_attempt == 0 && !*cancel_rx.borrow() => {
+                        collect_attempt += 1;
+                        tracing::warn!(
+                            "Empty Gemini reply captured; retrying response extraction once"
+                        );
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        if let Ok(fresh) = self.browser.extract_latest_response().await
+                            && (!fresh.text.trim().is_empty() || !fresh.thoughts.trim().is_empty())
+                        {
+                            break fresh;
+                        }
+                        if !r.text.trim().is_empty() {
+                            break r;
+                        }
+                        continue;
+                    }
+                    Ok(r) => break r,
+                    Err(e) => {
+                        let err_s = e.to_string();
+                        let is_transient = err_s.contains("Execution context was destroyed")
+                            || err_s.contains("Cannot find context")
+                            || err_s.contains("CDP response channel dropped")
+                            || err_s.contains("CDP WebSocket connection closed");
+                        if is_transient && collect_attempt == 0 && !*cancel_rx.borrow() {
+                            collect_attempt += 1;
+                            tracing::warn!(
+                                "Transient browser error during wait ({err_s}); retrying once"
+                            );
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                            continue;
+                        }
+                        let snap = self.browser.snapshot().await;
+                        self.record_cooldown_if_rate_limited(&session, &snap);
+                        self.emit(ServerEvent::BrowserStateChanged { snapshot: snap });
+                        if *cancel_rx.borrow() {
+                            self.set_state(
+                                &session.id,
+                                AgentState::Paused,
+                                auto_turn,
+                                Some("Stopped by user".to_string()),
+                            )
+                            .await;
+                            return Ok(RunSummary {
+                                turns_executed: auto_turn,
+                                final_state: AgentState::Paused,
+                                final_prose,
+                            });
+                        }
+                        return Err(e);
+                    }
                 }
             };
 

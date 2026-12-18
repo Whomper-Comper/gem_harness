@@ -228,7 +228,15 @@ struct ExtractedResponse {
     has_action_bar: bool,
     is_streaming: bool,
     #[serde(default)]
+    is_generating: bool,
+    #[serde(default)]
+    send_ready: bool,
+    #[serde(default)]
     is_transient_status: bool,
+    #[serde(default)]
+    last_dom_mutation_at: u64,
+    #[serde(default)]
+    dom_html_length: usize,
     response_count: usize,
 }
 
@@ -943,10 +951,17 @@ impl BrowserManager {
     {
         let start = Instant::now();
         let max_wait = Duration::from_secs(300);
+        let stall_timeout = Duration::from_secs(55);
+        let transient_pause_max = Duration::from_secs(90);
+        let no_response_stall = Duration::from_secs(60);
         let mut last_text = String::new();
         let mut last_thoughts = String::new();
-        let mut last_change = Instant::now();
+        let mut last_text_change = Instant::now();
+        let mut last_dom_change = Instant::now();
+        let mut last_dom_html_len: usize = 0;
+        let mut last_dom_mutation_ms: u64 = 0;
         let mut saw_response = false;
+        let mut transient_nav_retries: u32 = 0;
 
         loop {
             if *cancel_rx.borrow() {
@@ -955,82 +970,156 @@ impl BrowserManager {
             }
             if start.elapsed() > max_wait {
                 return Err(anyhow!(
-                    "Timed out waiting for Gemini response after {}s",
+                    "Turn stalled: timed out waiting for Gemini response after {}s",
                     max_wait.as_secs()
                 ));
             }
 
-            let poll_res = {
+            let poll_step: Result<ExtractedResponse> = {
                 let mut g = self.inner.lock().await;
                 let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
                 if g.backend.is_none() {
                     return Err(anyhow!("Browser disconnected while waiting for Gemini"));
                 }
                 let _ = Self::ensure_bridge_inner(&g).await;
-                let state = Self::inspect_bridge_state_inner(&g).await?;
-                g.current_url = state.url.clone();
-                if !state.active_model.trim().is_empty() {
-                    g.active_model = state.active_model.clone();
+                match Self::inspect_bridge_state_inner(&g).await {
+                    Ok(state) => {
+                        g.current_url = state.url.clone();
+                        if !state.active_model.trim().is_empty() {
+                            g.active_model = state.active_model.clone();
+                        }
+                        if state.needs_login {
+                            g.status = BrowserStatus::NeedsLogin;
+                            return Err(anyhow!(
+                                "Google Sign-In required while waiting for response"
+                            ));
+                        }
+                        if state.rate_limited {
+                            let msg = state
+                                .rate_limit_message
+                                .unwrap_or_else(|| "Rate limit reached".to_string());
+                            g.status = BrowserStatus::RateLimited(msg.clone());
+                            return Err(anyhow!("Gemini rate limit: {msg}"));
+                        }
+                        let backend = g.backend.as_deref().unwrap();
+                        eval_js(backend, "window.__geminiHarnessBridge.extractResponse(-1)").await
+                    }
+                    Err(e) => Err(e),
                 }
-
-                if state.needs_login {
-                    g.status = BrowserStatus::NeedsLogin;
-                    return Err(anyhow!(
-                        "Google Sign-In required while waiting for response"
-                    ));
-                }
-                if state.rate_limited {
-                    let msg = state
-                        .rate_limit_message
-                        .unwrap_or_else(|| "Rate limit reached".to_string());
-                    g.status = BrowserStatus::RateLimited(msg.clone());
-                    return Err(anyhow!("Gemini rate limit: {msg}"));
-                }
-
-                let backend = g.backend.as_deref().unwrap();
-                let extracted: ExtractedResponse =
-                    eval_js(backend, "window.__geminiHarnessBridge.extractResponse(-1)").await?;
-                extracted
             };
+
+            let poll_res = match poll_step {
+                Ok(r) => {
+                    transient_nav_retries = 0;
+                    r
+                }
+                Err(e) if is_transient_nav_err(&e) && transient_nav_retries < 6 => {
+                    transient_nav_retries += 1;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            if poll_res.dom_html_length != last_dom_html_len
+                || poll_res.last_dom_mutation_at > last_dom_mutation_ms
+            {
+                last_dom_html_len = poll_res.dom_html_length;
+                last_dom_mutation_ms = poll_res.last_dom_mutation_at;
+                last_dom_change = Instant::now();
+            }
 
             if poll_res.response_count > prev_count {
                 saw_response = true;
                 if poll_res.thoughts != last_thoughts {
                     last_thoughts = poll_res.thoughts.clone();
-                    last_change = Instant::now();
+                    last_text_change = Instant::now();
+                    last_dom_change = Instant::now();
                     on_thought(last_thoughts.clone());
                 }
                 if poll_res.text != last_text {
                     last_text = poll_res.text.clone();
-                    last_change = Instant::now();
+                    last_text_change = Instant::now();
+                    last_dom_change = Instant::now();
                     on_stream(last_text.clone());
                 }
 
+                let still_generating = poll_res.is_streaming || poll_res.is_generating;
+
                 if poll_res.is_transient_status {
                     // Gemini is showing a transient status banner (e.g. "Searching the web")
-                    // or progress spinner mid-turn; never treat this as final completion.
-                    last_change = Instant::now();
+                    // or spinner mid-turn; don't prematurely complete, but guard against eternal stall.
+                    last_text_change = Instant::now();
+                    if last_dom_change.elapsed() >= transient_pause_max {
+                        if let Ok(fresh) = self.extract_latest_response_raw().await
+                            && !fresh.text.trim().is_empty()
+                            && (fresh.has_action_bar || fresh.send_ready || !fresh.is_streaming)
+                        {
+                            return Ok(GeminiTurnOutput {
+                                text: fresh.text,
+                                thoughts: fresh.thoughts,
+                            });
+                        }
+                        return Err(anyhow!(
+                            "Turn stalled during transient status after {}s without DOM updates. Use Force Collect or Retry Turn.",
+                            last_dom_change.elapsed().as_secs()
+                        ));
+                    }
                 } else if !last_text.trim().is_empty() {
-                    if !poll_res.is_streaming {
-                        let stable_needed = if poll_res.has_action_bar {
-                            Duration::from_millis(1200)
+                    if !still_generating {
+                        let stable_needed = if poll_res.has_action_bar || poll_res.send_ready {
+                            Duration::from_millis(1000)
                         } else {
-                            Duration::from_millis(2800)
+                            Duration::from_millis(2500)
                         };
-                        if last_change.elapsed() >= stable_needed {
+                        if last_text_change.elapsed() >= stable_needed {
                             return Ok(GeminiTurnOutput {
                                 text: last_text,
                                 thoughts: last_thoughts,
                             });
                         }
-                    } else if poll_res.has_action_bar
-                        && last_change.elapsed() >= Duration::from_secs(6)
+                    } else if (poll_res.has_action_bar
+                        && last_text_change.elapsed() >= Duration::from_secs(6))
+                        || (poll_res.send_ready
+                            && last_text_change.elapsed() >= Duration::from_secs(4))
                     {
                         return Ok(GeminiTurnOutput {
                             text: last_text,
                             thoughts: last_thoughts,
                         });
+                    } else if last_dom_change.elapsed() >= stall_timeout {
+                        // True stall watchdog: re-query latest node directly before failing
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Ok(fresh) = self.extract_latest_response_raw().await {
+                            if fresh.text != last_text || fresh.dom_html_length != last_dom_html_len
+                            {
+                                last_text = fresh.text.clone();
+                                last_dom_html_len = fresh.dom_html_length;
+                                last_text_change = Instant::now();
+                                last_dom_change = Instant::now();
+                                on_stream(last_text.clone());
+                                continue;
+                            }
+                            if !fresh.text.trim().is_empty()
+                                && (fresh.has_action_bar || fresh.send_ready || !fresh.is_streaming)
+                            {
+                                return Ok(GeminiTurnOutput {
+                                    text: fresh.text,
+                                    thoughts: fresh.thoughts,
+                                });
+                            }
+                        }
+                        return Err(anyhow!(
+                            "Turn stalled after {}s without text or DOM updates ({} chars captured). Use Force Collect or Retry Turn.",
+                            stall_timeout.as_secs(),
+                            last_text.len()
+                        ));
                     }
+                } else if last_dom_change.elapsed() >= stall_timeout {
+                    return Err(anyhow!(
+                        "Turn stalled after {}s with empty response text. Use Force Collect or Retry Turn.",
+                        stall_timeout.as_secs()
+                    ));
                 }
             } else if saw_response
                 && !poll_res.is_streaming
@@ -1041,6 +1130,14 @@ impl BrowserManager {
                     text: last_text,
                     thoughts: last_thoughts,
                 });
+            } else if !saw_response
+                && start.elapsed() >= no_response_stall
+                && last_dom_change.elapsed() >= Duration::from_secs(45)
+            {
+                return Err(anyhow!(
+                    "Turn stalled: no Gemini response appeared within {}s. Use Retry Turn or check browser health.",
+                    no_response_stall.as_secs()
+                ));
             }
 
             tokio::select! {
@@ -1082,7 +1179,16 @@ impl BrowserManager {
         }
         let backend = g.backend.as_deref().unwrap();
         let snap: ModelListSnapshot =
-            eval_js(backend, "window.__geminiHarnessBridge.listModels()").await?;
+            match eval_js(backend, "window.__geminiHarnessBridge.listModels()").await {
+                Ok(s) => s,
+                Err(e) if is_transient_nav_err(&e) => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Self::ensure_bridge_inner(&g).await?;
+                    let backend = g.backend.as_deref().unwrap();
+                    eval_js(backend, "window.__geminiHarnessBridge.listModels()").await?
+                }
+                Err(e) => return Err(e),
+            };
         if !snap.active_model.trim().is_empty() {
             g.active_model = snap.active_model.clone();
         }
@@ -1137,6 +1243,25 @@ impl BrowserManager {
                 || (!query.trim().is_empty() && opt.id.eq_ignore_ascii_case(query.trim()));
         }
         Ok(out)
+    }
+
+    async fn extract_latest_response_raw(&self) -> Result<ExtractedResponse> {
+        let mut g = self.inner.lock().await;
+        let _ = Self::reattach_backend_if_needed_inner(&mut g).await;
+        if g.backend.is_none() {
+            return Err(anyhow!("Browser is not connected"));
+        }
+        Self::ensure_bridge_inner(&g).await?;
+        let backend = g.backend.as_deref().unwrap();
+        eval_js(backend, "window.__geminiHarnessBridge.extractResponse(-1)").await
+    }
+
+    pub async fn extract_latest_response(&self) -> Result<GeminiTurnOutput> {
+        let raw = self.extract_latest_response_raw().await?;
+        Ok(GeminiTurnOutput {
+            text: raw.text,
+            thoughts: raw.thoughts,
+        })
     }
 
     pub async fn stop_generation(&self) -> Result<()> {

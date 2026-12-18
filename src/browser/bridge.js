@@ -1,10 +1,33 @@
 (() => {
-  const BRIDGE_VERSION = 4;
+  const BRIDGE_VERSION = 5;
   if (window.__geminiHarnessBridge && window.__geminiHarnessBridge.__version === BRIDGE_VERSION) {
     return true;
   }
 
   let S = {};
+  let lastDomMutationAt = Date.now();
+  try {
+    if (window.__geminiHarnessObserver) {
+      window.__geminiHarnessObserver.disconnect();
+    }
+    const obs = new MutationObserver(() => {
+      lastDomMutationAt = Date.now();
+    });
+    if (document.body) {
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    } else {
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => {
+          try {
+            obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+          } catch (_) {}
+        },
+        { once: true }
+      );
+    }
+    window.__geminiHarnessObserver = obs;
+  } catch (_) {}
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
@@ -723,13 +746,32 @@
       const responses = queryAllFirst(S.model_response, document);
       const count = responses.length;
       const stopEl = firstMatch(S.stop_button, document, true);
+      const sendEl = firstMatch(S.send_button, document, true);
+      const micEl = firstMatch([
+        "button[aria-label*='Microphone' i]",
+        "button[aria-label*='Voice' i]",
+        "button[aria-label*='Dictate' i]",
+        "button[aria-label*='Use microphone' i]"
+      ], document, true);
+      const composerEl = firstMatch(S.composer, document, true);
+      const sendInteractive = Boolean(
+        !stopEl && (
+          (sendEl && !sendEl.disabled && sendEl.getAttribute("aria-disabled") !== "true") ||
+          (micEl && !micEl.disabled && micEl.getAttribute("aria-disabled") !== "true") ||
+          (composerEl && !composerEl.disabled && composerEl.getAttribute("aria-disabled") !== "true" && !sendEl)
+        )
+      );
       if (count === 0) {
         return {
           text: "",
           thoughts: "",
           hasActionBar: false,
           isStreaming: Boolean(stopEl),
+          isGenerating: Boolean(stopEl),
+          sendReady: sendInteractive,
           isTransientStatus: false,
+          lastDomMutationAt,
+          domHtmlLength: 0,
           responseCount: 0,
         };
       }
@@ -737,12 +779,17 @@
       const respEl = responses[targetIdx];
       const extracted = extractResponseElement(respEl);
       const isTransientStatus = detectTransientStatus(respEl);
+      const domHtmlLength = (respEl.innerHTML || "").length;
       return {
         text: extracted.text,
         thoughts: extracted.thoughts || "",
         hasActionBar: extracted.hasActionBar,
         isStreaming: Boolean(stopEl),
+        isGenerating: Boolean(stopEl) || isTransientStatus,
+        sendReady: sendInteractive,
         isTransientStatus,
+        lastDomMutationAt,
+        domHtmlLength,
         responseCount: count,
       };
     },
